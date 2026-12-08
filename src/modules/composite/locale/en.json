@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Composite Sub-individual · Parent-Injected Orchestrator",
+    "description": "Three presets + parent-driven injection: composite (lead scheduler & deputy), composite-blank (writable composable whiteboard), and composite-ro (physically read-only composable whiteboard). Editable fragment library in settings; selective context packets, 120k checkpoint auto-compact, ticket guards, and health probing.",
+    "detail": "docs/DETAIL.md"
+  }
+}

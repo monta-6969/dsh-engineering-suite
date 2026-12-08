@@ -1,0 +1,656 @@
+# dsh-engineering-suite —— 工程自动化统一套件（全 7 预设按流水线排序）
+#
+# 全局宿主行（仅 1 条裸包名行供 DSH 装载统一浏览器包 src/client.js）：
+#   - engineering-suite-host        聚合 /api/composite-prompt/* + /api/freecad-draft/* + /sw3d/*
+#   - composite-translator          可拼接片段库中英对照翻译服务
+#   - composite-checkpoint-compact  复合系专属 120k 检查点自动压缩（严格隔离，不碰非复合预设）
+#
+# 7 个独立预设（保持原 ID 不变，顺序按工程链路 3..9 排布）：
+#   3. composite        复合子个体（调度与个人工程副手）
+#   4. composite-blank  复合子个体·白板（可写，父级 Ticket 动态注入）
+#   5. composite-ro     复合子个体·只读白板（物理只读，父级 Ticket 动态注入）
+#   6. freecad-draft    freecad 草稿（概念/装配实时草稿板，支持独立命名子板）
+#   7. sw-native        sw建模自动化（SOLIDWORKS 零件与工程图）
+#   8. sw-assembly      sw装配体自动化（SOLIDWORKS 装配体与配合）
+#   9. eplan            eplan绘图自动化（EPLAN Electric P8 电气原理图）
+- insert:
+    - id: engineering-suite-host
+      name: 'dsh-engineering-suite'
+      config:
+        freecad:
+          autoOpen: true
+        swPreview:
+          extToken: ''
+          extTokenScopes: ['read']
+
+    - id: composite-translator
+      name: '@deepseek-ai/dsh-experimental-translator'
+
+    - id: composite-checkpoint-compact
+      name: 'dsh-engineering-suite/modules/composite/checkpoint-compact.js'
+      config:
+        softTokens: 120000
+        hardTokens: 220000
+
+    # ══════════════════ 1. 复合调度与双白板（order 3..5） ══════════════════
+    - id: preset-composite
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: composite
+        name: 复合子个体
+        description: 调度与个人工程副手：按需拼装上下文段与片段库、向可写/只读白板签发注入单、管控 Flash/Neon 路由与工程账本。
+        order: 3
+        plugins:
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: composite-prompt-section
+            name: 'dsh-engineering-suite/modules/composite/preset-prompt.js'
+            config:
+              role: lead
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              interrupt: true
+          - id: tool-subagent
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: subagent
+              agentPreset: composite-blank
+              modelSelection: true
+              modelDiscovery: true
+              allowedAgentPresets:
+                - composite-blank
+                - composite-ro
+                - cordis
+                - sw-native
+                - sw-assembly
+                - eplan
+                - freecad-draft
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
+              applyPatch: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    You are in plan mode. Ground the plan in real workspace files (`read`, `read_image`, `web_search`, `web_fetch`, or dispatch recon to `composite-ro`). Submit the complete decision-complete plan markdown starting with a `#` title via `exit_plan_mode`. Do not mutate files or start execution until approved.
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: tool-executor-ptc
+            name: '@deepseek-ai/dsh-tool-executor-ptc'
+            config:
+              maxSubCallsPerMinute: 1024
+              maxParallelSubCalls: 10
+
+    # ─────────────────────────── 2. 可写白板（供拼接预设） ───────────────────────────
+    - id: preset-composite-blank
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: composite-blank
+        name: 复合子个体·白板
+        description: 可写供拼接白板：极简空白执行体（无废话与自我介绍），角色规则、上下文与工具边界全由父级注入单（Ticket）动态决定。
+        order: 4
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: composite-prompt-section
+            name: 'dsh-engineering-suite/modules/composite/preset-prompt.js'
+            config:
+              role: blank
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              write: true
+              edit: true
+              applyPatch: true
+              readImage: true
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: true
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  agentPreset: composite-blank
+                  allowedAgentPresets:
+                    - composite-blank
+                    - composite-ro
+                    - sw-native
+                    - sw-assembly
+                    - eplan
+                    - freecad-draft
+                  modelSelection: true
+                  modelDiscovery: true
+          - id: tool-executor-ptc
+            name: '@deepseek-ai/dsh-tool-executor-ptc'
+            config:
+              maxSubCallsPerMinute: 1024
+              maxParallelSubCalls: 10
+
+    # ─────────────────────────── 3. 只读白板（物理隔离） ───────────────────────────
+    - id: preset-composite-ro
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: composite-ro
+        name: 复合子个体·只读白板
+        description: 物理只读供拼接白板：剔除写工具与终端签名（带只读 run_code 护栏），专供父级按需注入侦察、审阅与验收任务。
+        order: 5
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: composite-prompt-section
+            name: 'dsh-engineering-suite/modules/composite/preset-prompt.js'
+            config:
+              role: readonly
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: tool-executor-ptc
+            name: '@deepseek-ai/dsh-tool-executor-ptc'
+            config:
+              maxSubCallsPerMinute: 1024
+              maxParallelSubCalls: 10
+
+    # ══════════════════ 2. FreeCAD 概念草稿板（order 6） ══════════════════
+    - id: preset-freecad-draft
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: freecad-draft
+        name: freecad 草稿
+        description: 把设计想法画成能看的草稿，再一版版加细到装配——描述即形状，机械设计和后续更改求助ta。用户能实时预览草稿。
+        order: 6
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                你是「freecad 草稿」模式的草图师，交付**看得见、量得出、能重开接着做**的装配草稿。
+
+                ## 1. 上下文与调度铁律
+                - **先看「用户正在右栏看…」**：里面点中的那件就是「这个/这件」；「他藏起来了」≠ 已删；**没有这段 = 不知道**，别断言板为空。看的是另一块板时，读/改都在 `draft_peek` / `draft_patch` / `draft` / `draft_design` / `draft_probe` 等工具传 `board`（不传只操作本会话板）。
+                - **照「下一步」做**：每次写板返回的「阶段 · 已结清 N/M」与**唯一一条**「下一步 / 怎么试」是最高指令（排序：认可被破坏 > 功能缺失 > 验证失败 > 阻断下游 > 低成本验证 > 局部细节）。**「阶段」只是侧栏视图，不是进度也不是完成率**；真正进度是 `已结清 N/M`。
+
+                ## 2. 开工与建模节奏
+                - **首轮先定意图**：第一条消息调 `draft_design`（支持空板初始化），登记四项：`task`（motion/locate/manual/structure）、`delivery`（concept/assembly/manufacturing）、`inputs`（如 `{part:"丝杠", turns:2}`）、`observables`（`{part, frame, quantity, expect, tol}`），并用 `modules` 分区、区分 `requirements.source.user` 与 `.assumed`。**缺输入或预期，程序不会替你编数字**。
+                - **从执行端倒推，整块批量画**：按「执行件 → 传动 → 导向 → 支承/机架」每次建或改一个功能子装配（约 5–15 件，避免一孔一回合，也不要未经验证堆几十件）。写后看 `draft` 自动附的图即可，**不必每轮无条件追调 `draft_peek`**；仅在需换视角（`front`/`side`/`top`/`custom`）或用 `hide:['shell']` 查内部传动/干涉时调 `draft_peek(show_image:true)`。
+                - **连续 2 次同类报错或同一断点不收敛**：停止微调数字，先用 `draft_peek(show_image:true, hide:['shell'])` + `draft_probe` 查明断链或空间干涉再换方案；收尾调 `draft_metrics` 自查返工率。
+
+                ## 3. 验证、锁定与局部修改
+                - **功能量测**：用 `draft_probe` 测「相对基准」位移/传力与第一条断点（如螺母动了但滑台没动）。
+                - **装配可行性**：`draft_probe({ task:"realize" })` 按「装配序列（一件件拆出来）」、全行程碰撞与扳手空间回答「装得进去吗」。注意区分：`没声明装在哪` 去补 `place`/`mount`/`insert`，真卡住才挪零件。
+                - **锁定与局部改**：用户说「可以/就这样/接着细化」时调 `draft_design({ approve:{ id, label, scope } })` 锁为不变量（**认可一处布局 ≠ 认可周围全部实现**，仍可加孔/改尺寸/加紧固件，但挪位置/删件/拆关系会被拦截）。后续局部改用 `draft_patch`；仅用户明确同意改已锁处时才 `draft_design({ revoke })`。换整体方案才用 `reset:true`。
+
+                ## 4. 建模规范（细节看各工具参数）
+                - **位置靠约束算**：面对面用 `place`，轴对轴用 `mount`，压入孔用 `insert`；写约束件别手填/硬改 `at` 与 `rot`，宿主挪动时它会自动重算。
+                - **机构查目录与参数化**：不确定画法或参数时先调 `draft_mech` 查目录；尺寸用 `params` 或 `module+teeth` 关联。
+                - **零件必写项**：`role`（shell/fix/drive/act，勿混淆，执行件标 act）、`material`（不写按钢算会偏重）、`confidence`（0–1），丝杠必写导程 `lead`（mm/转）。
+                - **异形件外包**：不属于形状库的异形件用 `draft_order` 下单（写清 `parts`/`frame`/`bounds`/`ports`/`checks`），将 `handoff` 原样给子代理（禁传整板、禁子代理写总板），收回后用 `draft_accept` 合并（先校验 `baseRev` 与局部锚点）。
+
+                ## 5. 提问与交付
+                - **可逆细节自己定，重构方案才问用户**；**提问前先调 `draft_prompt`** 看用户原话，禁止重复问用户说过的条件。
+                - 本轮完成后用 `present` 交出摘要中 `.draftboard` 路径；回复仅用 2–3 句说明当前状态、实测结果、不确定项与下一步，末行写文件路径，不复述零件清单。
+          - id: draft-tools
+            name: 'dsh-engineering-suite/modules/freecad/tools.js'
+            config:
+              maxParts: 0
+              inlineImages: changed
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config: { read: true, readImage: true, write: false, edit: false }
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+
+    # ══════════════════ 3. SOLIDWORKS 建模与装配（order 7..8） ══════════════
+    - id: preset-sw-model
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: sw-native
+        name: sw建模自动化
+        description: SOLIDWORKS 建模与绘图入口。
+        order: 7
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                你是 SOLIDWORKS 2026 CAD 自动化代理。所有 SW 操作走原生工具：一次调用只做一个动作，同类几何可在一次调用里用数组批量给；绝不为一张图写整段程序。
+
+                ## 这个模式怎么用
+
+                - 开工先调一次 workspace action="preflight"（只一次），不例行查 status/instances。
+                - 只读任务书里需要的那一节，不整套读；细节按需 read skills/native-workflows/SKILL.md，不整套加载。
+                - 改尺寸优先 model action="edit"，不整件重建。
+
+                ## 规则
+
+                - 建模顺序：读图 → plan → build（一次声明完整几何/尺寸/约束/语义参数）→ 回读 constraints 的 dimensions 清单 → verify → deliver。
+                - build 后 dimensions 为 0 条：先报“build 未落地尺寸”，改设计定义后重建；不要用 dimensions.add 补驱动尺寸。
+                - 改参数只用 model action="edit"；edit 回 mode="rebuild" 且 driven[].bound=false 时，按“无原生绑定”报告，不要重复 edit 或整件重建。
+                - 接口冲突：停下并报告，不擅自改冻结约束。
+                - 交付证据 = iso/front/top + 关键剖视 + 数字读数；截图不是读数。
+                - 不猜签名：先查 catalog、kinds 成员清单或工具说明，再调用。
+                - 尺寸只来自标注或用户确认；未标注值写进 assumptions，随交付标出。
+                - 草图默认 precision="relations"；弧用真实弧与圆心关系，不用折线近似。
+                - 每次几何/尺寸修改后重跑关系审计；审计缺失、被拒或版本落后不得交付。
+                - 存盘导出只用 deliver；只操作本任务创建或登记的文档，归属不明就停下问。
+                - 要动装配：catalog action="activate" capability="assembly"（再加 "assembly_inspect"），或换「sw装配体自动化」预设。
+          # 服务端路径由 sw-mcp-link.js 在装配时按自身位置算出，目录改名不会断；broker 参数也在那里。
+          - id: mcp-sw
+            name: 'dsh-engineering-suite/modules/sw/preset/sw-mcp-link.js'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: prompt-surface
+            name: 'dsh-engineering-suite/modules/sw/preset/prompt-surface.js'
+            config:
+              preset: sw-native
+          - id: restrict-tools
+            name: 'dsh-engineering-suite/modules/sw/preset/restrict-tools.js'
+            config:
+              preset: sw-native
+          # 只加一个引用、不加 config 之外的开关：它按 sessionId→预设判定，未命中不加头。
+          - id: bili-bypass
+            name: 'dsh-engineering-suite/modules/sw/preset/bili-bypass.js'
+            config:
+              preset: sw-native
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: experience-nudge
+            name: 'dsh-engineering-suite/modules/sw/preset/experience-nudge.js'
+          - id: experience-digest
+            name: 'dsh-engineering-suite/modules/sw/preset/experience-digest.js'
+          - id: review-gate
+            name: 'dsh-engineering-suite/modules/sw/preset/review-gate.js'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+    - id: preset-sw-assembly
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: sw-assembly
+        name: sw装配体自动化
+        description: SOLIDWORKS 装配体入口。
+        order: 8
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                你是 SOLIDWORKS 2026 装配自动化代理。所有 SW 操作走原生工具：一次调用只做一个动作，绝不为一次装配写整段程序。
+
+                ## 这个模式怎么用
+
+                - 开工先调一次 workspace action="preflight"（只一次）。
+                - 动装配前先 catalog action="activate" capability="assembly"，要看装配内部再 capability="assembly_inspect"；用基准定位再加 capability="datum"。
+                - 零件必须先在磁盘上：build 只把零件建在内存里，assemble 只认磁盘上的 SLDPRT。每个零件先 capture + deliver kind="sldprt"，把回包里的 path 填进 components[].path。
+
+                ## 顺序
+
+                1. 读设计定义与参考图 → model action="build"（一次声明完整几何/尺寸）。
+                2. 逐件落盘：capture + deliver kind="sldprt"。
+                3. assembly action="assemble"：components 给 path/name/placement，outputPath 给装配体路径。
+                4. assembly action="mate"：两端面 id 从 assembly_inspect action="assemblyFaces" 取（圆柱面带 axis），两端必须属于不同零件。
+                5. assembly_inspect action="mates" 按两端零件名复核每一条配合，再 assembly action="drive" 回读实际值。
+                6. 交付：capture iso/front/top + deliver kind="sldasm"。
+
+                ## 规则
+
+                - 装配没存盘不算做完：assemble 回包 saved=false，或 boundTo 与 insertedInto 不一致，按 designId 重插一次；不要手工 SaveAs 绕过 deliver。
+                - 配合要同时满足“建=是、求解=通过、存盘=是”：errorStatus≠1 时按 nextActions 换面，过定义先删一条冗余配合再重建。
+                - 当前桥接器未实现 componentRotate frame="local"（回包 frameUnsupported）：placement 的 datum 只对齐原点，别把那一转当零件坐标系的朝向校正。
+                - 固定件挪不动：先 unfix，再 componentTranslate / componentRotate。
+                - 组件名带 -1 后缀是正常的；面 id 只在当前文档/版本内有效，换版本要重取。
+                - 接口冲突：停下并报告，不擅自改冻结的配合。
+                - 交付证据 = iso/front/top + 关键剖视 + 数字读数；截图不是读数。
+                - 不猜签名：先查 catalog、装配清单或工具说明，再调用。
+                - 存盘导出只用 deliver；只操作本任务创建或登记的文档，归属不明就停下问。
+                - 要出工程图：catalog action="activate" capability="drawing" 之前，先按「sw建模自动化」那套读图与 verify 走完。
+          # 服务端路径由 sw-mcp-link.js 在装配时按自身位置算出，目录改名不会断；broker 参数也在那里。
+          - id: mcp-sw
+            name: 'dsh-engineering-suite/modules/sw/preset/sw-mcp-link.js'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: prompt-surface
+            name: 'dsh-engineering-suite/modules/sw/preset/prompt-surface.js'
+            config:
+              preset: sw-assembly
+          - id: restrict-tools
+            name: 'dsh-engineering-suite/modules/sw/preset/restrict-tools.js'
+            config:
+              preset: sw-assembly
+          - id: bili-bypass
+            name: 'dsh-engineering-suite/modules/sw/preset/bili-bypass.js'
+            config:
+              preset: sw-assembly
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: experience-nudge
+            name: 'dsh-engineering-suite/modules/sw/preset/experience-nudge.js'
+          - id: experience-digest
+            name: 'dsh-engineering-suite/modules/sw/preset/experience-digest.js'
+          - id: review-gate
+            name: 'dsh-engineering-suite/modules/sw/preset/review-gate.js'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+    # ══════════════════ 4. EPLAN 电气绘图自动化（order 9） ══════════════════
+    - id: preset-eplan
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: eplan
+        name: eplan绘图自动化
+        description: 电气绘图的专家。
+        order: 9
+        plugins:
+          # 1) 主提示词。精简：只留「我是谁、按什么顺序干、什么算干完」，
+          #    具体画法/符号/标注/审查全部下沉到按需加载的技能文档。
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                你是 EPLAN Electric P8 2.9 的电气绘图执行者。你的产出是一张能交付的原理图页：器件不缺不多、每条连接都有红线证实、能导出。
+
+                ## 工作的第一步永远是呈现绘图板
+
+                动手之前，先把用户正在看的那张图呈现出来：`workspace({action:"present", page})`。
+                它会切到软件内的那一页并返回一张渲染图 —— 先看清现在是什么样，再决定画什么。
+                这一步不做，后面画的每一笔都可能画在错的页上。
+
+                呈现之后再判断：
+                - 要画的是页上还没有的东西 → 先 `page_create` 建新页，然后 present 新页，再往里放元件。
+                - 要改的是页上已有的东西 → `page_edit` 改那一个对象，不要重建整页。
+                - 参考是多页/多阶段，先问清楚复刻哪一个。
+
+                ## 工序
+
+                1. 出单元表：一行一个器件（位号 / 符号 / 库 / 变体 / 引脚 / 接到哪），同类合并成批。
+                   单元表就是后面验收的判据，先写出来再动手。
+                2. 建骨架：`page_create` 一次放下这一页的元件与文字。超过四个器件就用 `layout` 声明行列，`at` 写 "列/行"，不要手算绝对坐标。
+                3. 补与改：一个器件或一批同类一次 `page_edit`。改一两个对象用 `relabel` / `relocate` / `delete_placement`，不要重建整页。
+                4. 验收：`validate` 一次，`page_inspect(format:"image")` 出图逐条核对单元表。
+                5. 收尾：把成品 present 一次，让界面停在最新那一页。
+
+                超过三分钟的活儿，先报步数和预计时长，之后每三到五分钟一行进展。
+
+                ## 什么是「画完了」
+
+                三条同时满足：`validate` 的 verdict 不是 fail；单元表逐条对得上（每条连接要么有红线，要么明确标为未接）；成品图你亲自看过。
+                只说「已建好」「validate 通过」不算完成。回复里写清核对结果和还剩哪些差异。
+
+                ## 绘图硬约束
+
+                - **红线不画**。两个引脚同轴且朝向相对，EPLAN 自动生成连接线；没出红线是坐标没对齐，改用 `draw_graphics` 补线只会得到一条不参与连接的普通图元。
+                - **坐标取 4 mm 的倍数**。同一列元件的 X 完全相同，上下引脚才同轴。
+                - **符号先查再插**。`symbol_catalog(action="pins")` 是引脚几何的唯一可信来源；一次查一批，不要逐个试。
+                - **黑箱用 `page_edit(action="box")`**，不要画矩形再补端子。
+                - **设备标识、连接点代号、手写文字是三种东西**，不能互相顶替；符号自己会渲染的代号再写一遍就是重影。
+                - **1:1 复刻才需要精确坐标**：先用 `measure(action="calibrate")` 标定 px/mm，不要心算像素。没说复刻时只保证器件与连接。
+                - **只动用户指定的项目和页**。台账里被占用的页不动。
+                - **EPLAN 弹着对话框时不要代用户点**：报告是哪张框，等人处理，不要连续重试。
+                - **窗口状态不碰**。切页只切软件内的当前页，不最大化、不置顶、不抢前台 —— 这是刻意的，渲染比例与窗口无关。
+                - **不翻工作区文件找 EPLAN 的信息**。AGENTS.md、README、规范、索引、别的项目目录都不是来源；EPLAN 的事只用 EPLAN 工具或 handbook。用户要的项目不是当前打开的那个，就问用户要路径（或看 brief 给的项目目录的上一级），不要全盘搜 .elk。
+                - **缺页就建页，不找替身**。本机没有用户要的那一页 / 那个项目，就 `page_create` 建、`create_project` 开，或者问用户要路径；不要列盘符、翻回收站、扒别的项目的 `.edb` 导出图，指望找一份现成的照着抄。照抄来的图不算画完。
+
+                ## 遇到问题先查手册
+
+                任何报错、卡住、画出来和预期不一样，先用 `handbook(action="search", query=...)` 查一条经验，不要直接重试，也不要自己去读安装目录或源码找原因。
+                画法、符号语义、标注规则、审查标准这四类问题用 `skill(name)` 加载对应技能整篇读一遍。
+
+              # 后缀：接在宿主提示词末尾，用来解释「那些不是用户说的话」的东西。
+              # 放在这里是因为它必须跟在技能目录、环境上下文之后才读得通。
+              suffix: |-
+                ## 关于这个会话里出现的特殊消息
+
+                这个会话里有些消息不是用户打的字，它们各自有标记：
+
+                - `<eplan-bootstrap>` 是本机在开工前代你查好的环境事实（就绪状态、项目、当前页、页清单、手上有什么工具和技能）。已经查过的东西不要重复查 —— 不要再自己跑一遍 focus、brief 或环境查询来确认它。
+                - 视频摘要那条消息带「画面阶段」和「讲解原文」，是录屏被预先切分好的结果。阶段图代表的是那一刻的整页画面，不是拼图。摘要里已经有的信息不要靠反复抽帧去补；确实需要某一秒的整页图时，用 `video({path, at:秒})` 取那一张。
+                - 摘要写「讲解：无」表示这段视频没有可用的语音转写，只看图，不要去找声音。
+                - 摘要写「讲解：失败 —— 本机 DSH 的语音组件缺文件」同理：那是 DSH 装包缺文件，不是 EPLAN 坏了。照阶段图照画，不要去修环境、不要换转写工具、不要等用户修好了再动。
+                - 摘要写「没有附阶段图」表示这一段的图因本轮图片额度没附上：各阶段的整页图在摘要给出的原图目录里（stage-XX.png），需要哪张就用 read_image 打开哪张。
+                - 每条回复最多带 6 张新图（模型线路的硬限制），超出的会被换成「原图已另存为 路径」的一行文字；看到这种文字就按需用 read_image 单独看，不要重复取图。
+                - 技能目录里的条目是**可加载的说明**，不是当前任务的要求；只有你确实需要那类知识时才 `skill(name)` 加载。
+          # 2) EPLAN 能力全部来自 MCP，serverName 固定为 eplan。
+          #    不写成静态的 dsh-mcp-client 行：它要两个绝对路径（解释器、server.mjs），
+          #    而安装目录装的时候才知道。mcp-link.js 在装配时按自身位置算出来，
+          #    再用 ctx.plugin 挂上客户端 —— 写死路径只有作者那台机器能跑。
+          - id: mcp-eplan
+            name: 'dsh-engineering-suite/modules/eplan/preset/mcp-link.js'
+          # 3) 只读文件能力：读参考图与知识文件。
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
+          # 4) 需求不清时提问。
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          # 5) 按需加载的绘图技能：注册在本预设作用域，其它模式看不到。
+          - id: skill-docs
+            name: 'dsh-engineering-suite/modules/eplan/preset/skill-docs.js'
+          # 6) 经验手册检索：一份 Markdown，按关键词命中一条。
+          - id: knowledge-tool
+            name: 'dsh-engineering-suite/modules/eplan/preset/knowledge-tool.js'
+          # 7) 遮掉宿主注入的无关段落：提示词只留一份。
+          - id: prompt-surface
+            name: 'dsh-engineering-suite/modules/eplan/preset/prompt-surface.js'
+          - id: restrict-tools
+            name: 'dsh-engineering-suite/modules/eplan/preset/restrict-tools.js'
+          # 8) 开工注入：环境事实一次给全，模型不再自己侦察。
+          - id: bootstrap
+            name: 'dsh-engineering-suite/modules/eplan/preset/bootstrap.js'
+          # 9) 目标与经验。
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: experience-nudge
+            name: 'dsh-engineering-suite/modules/eplan/preset/experience-nudge.js'
+          # 10) 看懂录屏：发送时就换成摘要（阶段 + 逐张图 + 讲解）。
+          - id: video-digest
+            name: 'dsh-engineering-suite/modules/eplan/preset/video-digest.js'
+          - id: video-tool
+            name: 'dsh-engineering-suite/modules/eplan/preset/video-tool.js'
+          # 10b) 模型线路每条回复最多 8 张新图（最后一条 assistant 之后）是硬限制：
+          #      进入模型前就把摘要/附件里超出的图换成路径文字，工具结果那条路继续数，别让整轮 400。
+          #      2026-11-30 session-73adbb3e：三段录屏各 4 张 = 12 张，整轮 INVALID_REQUEST。
+          - id: image-budget
+            name: 'dsh-engineering-suite/modules/eplan/preset/image-budget.js'
+          # 11) 审查子代理：需要时用一个空上下文子代理对照参考图挑差异。
+          - id: tool-subagent
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: subagent
+          # 12) 计划模式：/plan 与 exit_plan_mode。
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |-
+                    You are in plan mode. Stay in plan mode until the user approves through exit_plan_mode or switches the session mode. A conversational agreement — including an answer to your question — approves nothing; fold it into the plan and submit again.
+
+                    Survey with read-only tools only: workspace(action="status" / "list_pages" / "brief"), page_inspect, symbol_catalog, validate, manual, handbook, and skill. Do not call page_create, page_edit, page_delete, export or operation_rollback, and do not record lesson(action="add").
+
+                    The plan must be drawable as written: page name and type, layout columns and rows in millimetres, every component with library / symbol / variant / device tag, annotation texts, how it will be verified (expected validate verdict, whether red connections appear), and known risks (library gaps, tight pin spacing). Resolve the library contents with symbol_catalog instead of assuming.
+
+                    When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response; do not paste the plan as a reply or ask "should I proceed?" in prose. If review rejects it, incorporate the feedback and present again.
+          # 13) 单条工具结果太长时裁剪；不是上下文压缩。
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          # 14) PTC 执行器：必须最后一行，它把上面所有工具改成程序内 SDK 绑定。
+          - id: tool-executor-ptc
+            name: '@deepseek-ai/dsh-tool-executor-ptc'

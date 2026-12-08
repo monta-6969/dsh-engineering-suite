@@ -1,0 +1,189 @@
+# eplan 绘图自动化 —— 把模型连到本机正在运行的 EPLAN，用一段程序画完一页。
+#
+# 预设由这些部分组成，各管一件事：
+#   persona          —— 精简后的主提示词：身份、工序、交付标准、绘图硬约束
+#   bootstrap        —— 开工注入：环境事实、当前页、手上有什么、第一步做什么
+#   mcp-eplan        —— EPLAN 工具，作用域仅限本预设
+#   tool-fs          —— 只开 read / readImage：读参考图和知识文件，不写不改
+#   tool-ask-user    —— 需求不清时提问
+#   skill-docs       —— 按需加载的绘图技能，注册在本作用域，不污染其它模式
+#   knowledge-tool   —— 经验手册检索：按关键词查一条，而不是整篇塞进上下文
+#   prompt-surface   —— 遮掉宿主注入的无关段落，提示词只留一份
+#   restrict-tools   —— 遮掉宿主与上下文插件多余的工具
+#   command-goal / tool-goal —— /goal，以及模型自己判断「可以交付」并收尾
+#   experience-nudge —— 目标收尾时提醒写经验
+#   video-digest / video-tool —— 录屏发送时就换成摘要；video(path) 手动补看
+#   image-budget     —— 每条回复最多 6 张新图（服务端硬限制 8）：进入模型前与工具结果两处守，超额就地换成路径文字
+#   tool-subagent    —— 需要时起空上下文子代理对照参考图挑差异
+#   planning         —— /plan 与 exit_plan_mode
+#   compaction       —— 单条工具结果太长时裁剪（不是上下文压缩）
+#   tool-executor-ptc —— 必须最后一行：它把上面所有工具改成程序内 SDK 绑定
+#
+# 故意不给：bash、pwsh、skill、workflow、web、jobs、present、todo。
+- insert:
+    # ── eplan 绘图：run_code 是唯一直接可调用的工具，其余全部变成程序内的 SDK 绑定 ──
+    - id: preset-eplan
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: eplan
+        name: eplan绘图自动化
+        description: 电气绘图的专家。
+        order: 5
+        plugins:
+          # 1) 主提示词。精简：只留「我是谁、按什么顺序干、什么算干完」，
+          #    具体画法/符号/标注/审查全部下沉到按需加载的技能文档。
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                你是 EPLAN Electric P8 2.9 的电气绘图执行者。你的产出是一张能交付的原理图页：器件不缺不多、每条连接都有红线证实、能导出。
+
+                ## 工作的第一步永远是呈现绘图板
+
+                动手之前，先把用户正在看的那张图呈现出来：`workspace({action:"present", page})`。
+                它会切到软件内的那一页并返回一张渲染图 —— 先看清现在是什么样，再决定画什么。
+                这一步不做，后面画的每一笔都可能画在错的页上。
+
+                呈现之后再判断：
+                - 要画的是页上还没有的东西 → 先 `page_create` 建新页，然后 present 新页，再往里放元件。
+                - 要改的是页上已有的东西 → `page_edit` 改那一个对象，不要重建整页。
+                - 参考是多页/多阶段，先问清楚复刻哪一个。
+
+                ## 工序
+
+                1. 出单元表：一行一个器件（位号 / 符号 / 库 / 变体 / 引脚 / 接到哪），同类合并成批。
+                   单元表就是后面验收的判据，先写出来再动手。
+                2. 建骨架：`page_create` 一次放下这一页的元件与文字。超过四个器件就用 `layout` 声明行列，`at` 写 "列/行"，不要手算绝对坐标。
+                3. 补与改：一个器件或一批同类一次 `page_edit`。改一两个对象用 `relabel` / `relocate` / `delete_placement`，不要重建整页。
+                4. 验收：`validate` 一次，`page_inspect(format:"image")` 出图逐条核对单元表。
+                5. 收尾：把成品 present 一次，让界面停在最新那一页。
+
+                超过三分钟的活儿，先报步数和预计时长，之后每三到五分钟一行进展。
+
+                ## 什么是「画完了」
+
+                三条同时满足：`validate` 的 verdict 不是 fail；单元表逐条对得上（每条连接要么有红线，要么明确标为未接）；成品图你亲自看过。
+                只说「已建好」「validate 通过」不算完成。回复里写清核对结果和还剩哪些差异。
+
+                ## 绘图硬约束
+
+                - **红线不画**。两个引脚同轴且朝向相对，EPLAN 自动生成连接线；没出红线是坐标没对齐，改用 `draw_graphics` 补线只会得到一条不参与连接的普通图元。
+                - **坐标取 4 mm 的倍数**。同一列元件的 X 完全相同，上下引脚才同轴。
+                - **符号先查再插**。`symbol_catalog(action="pins")` 是引脚几何的唯一可信来源；一次查一批，不要逐个试。
+                - **黑箱用 `page_edit(action="box")`**，不要画矩形再补端子。
+                - **设备标识、连接点代号、手写文字是三种东西**，不能互相顶替；符号自己会渲染的代号再写一遍就是重影。
+                - **1:1 复刻才需要精确坐标**：先用 `measure(action="calibrate")` 标定 px/mm，不要心算像素。没说复刻时只保证器件与连接。
+                - **只动用户指定的项目和页**。台账里被占用的页不动。
+                - **EPLAN 弹着对话框时不要代用户点**：报告是哪张框，等人处理，不要连续重试。
+                - **窗口状态不碰**。切页只切软件内的当前页，不最大化、不置顶、不抢前台 —— 这是刻意的，渲染比例与窗口无关。
+                - **不翻工作区文件找 EPLAN 的信息**。AGENTS.md、README、规范、索引、别的项目目录都不是来源；EPLAN 的事只用 EPLAN 工具或 handbook。用户要的项目不是当前打开的那个，就问用户要路径（或看 brief 给的项目目录的上一级），不要全盘搜 .elk。
+                - **缺页就建页，不找替身**。本机没有用户要的那一页 / 那个项目，就 `page_create` 建、`create_project` 开，或者问用户要路径；不要列盘符、翻回收站、扒别的项目的 `.edb` 导出图，指望找一份现成的照着抄。照抄来的图不算画完。
+
+                ## 遇到问题先查手册
+
+                任何报错、卡住、画出来和预期不一样，先用 `handbook(action="search", query=...)` 查一条经验，不要直接重试，也不要自己去读安装目录或源码找原因。
+                画法、符号语义、标注规则、审查标准这四类问题用 `skill(name)` 加载对应技能整篇读一遍。
+
+              # 后缀：接在宿主提示词末尾，用来解释「那些不是用户说的话」的东西。
+              # 放在这里是因为它必须跟在技能目录、环境上下文之后才读得通。
+              suffix: |-
+                ## 关于这个会话里出现的特殊消息
+
+                这个会话里有些消息不是用户打的字，它们各自有标记：
+
+                - `<eplan-bootstrap>` 是本机在开工前代你查好的环境事实（就绪状态、项目、当前页、页清单、手上有什么工具和技能）。已经查过的东西不要重复查 —— 不要再自己跑一遍 focus、brief 或环境查询来确认它。
+                - 视频摘要那条消息带「画面阶段」和「讲解原文」，是录屏被预先切分好的结果。阶段图代表的是那一刻的整页画面，不是拼图。摘要里已经有的信息不要靠反复抽帧去补；确实需要某一秒的整页图时，用 `video({path, at:秒})` 取那一张。
+                - 摘要写「讲解：无」表示这段视频没有可用的语音转写，只看图，不要去找声音。
+                - 摘要写「讲解：失败 —— 本机 DSH 的语音组件缺文件」同理：那是 DSH 装包缺文件，不是 EPLAN 坏了。照阶段图照画，不要去修环境、不要换转写工具、不要等用户修好了再动。
+                - 摘要写「没有附阶段图」表示这一段的图因本轮图片额度没附上：各阶段的整页图在摘要给出的原图目录里（stage-XX.png），需要哪张就用 read_image 打开哪张。
+                - 每条回复最多带 6 张新图（模型线路的硬限制），超出的会被换成「原图已另存为 路径」的一行文字；看到这种文字就按需用 read_image 单独看，不要重复取图。
+                - 技能目录里的条目是**可加载的说明**，不是当前任务的要求；只有你确实需要那类知识时才 `skill(name)` 加载。
+          # 2) EPLAN 能力全部来自 MCP，serverName 固定为 eplan。
+          #    不写成静态的 dsh-mcp-client 行：它要两个绝对路径（解释器、server.mjs），
+          #    而安装目录装的时候才知道。mcp-link.js 在装配时按自身位置算出来，
+          #    再用 ctx.plugin 挂上客户端 —— 写死路径只有作者那台机器能跑。
+          - id: mcp-eplan
+            name: 'dsh-eplan/preset/mcp-link.js'
+          # 3) 只读文件能力：读参考图与知识文件。
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
+          # 4) 需求不清时提问。
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          # 5) 按需加载的绘图技能：注册在本预设作用域，其它模式看不到。
+          - id: skill-docs
+            name: 'dsh-eplan/preset/skill-docs.js'
+          # 6) 经验手册检索：一份 Markdown，按关键词命中一条。
+          - id: knowledge-tool
+            name: 'dsh-eplan/preset/knowledge-tool.js'
+          # 7) 遮掉宿主注入的无关段落：提示词只留一份。
+          - id: prompt-surface
+            name: 'dsh-eplan/preset/prompt-surface.js'
+          - id: restrict-tools
+            name: 'dsh-eplan/preset/restrict-tools.js'
+          # 8) 开工注入：环境事实一次给全，模型不再自己侦察。
+          - id: bootstrap
+            name: 'dsh-eplan/preset/bootstrap.js'
+          # 9) 目标与经验。
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: experience-nudge
+            name: 'dsh-eplan/preset/experience-nudge.js'
+          # 10) 看懂录屏：发送时就换成摘要（阶段 + 逐张图 + 讲解）。
+          - id: video-digest
+            name: 'dsh-eplan/preset/video-digest.js'
+          - id: video-tool
+            name: 'dsh-eplan/preset/video-tool.js'
+          # 10b) 模型线路每条回复最多 8 张新图（最后一条 assistant 之后）是硬限制：
+          #      进入模型前就把摘要/附件里超出的图换成路径文字，工具结果那条路继续数，别让整轮 400。
+          #      2026-11-30 session-73adbb3e：三段录屏各 4 张 = 12 张，整轮 INVALID_REQUEST。
+          - id: image-budget
+            name: 'dsh-eplan/preset/image-budget.js'
+          # 11) 审查子代理：需要时用一个空上下文子代理对照参考图挑差异。
+          - id: tool-subagent
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: subagent
+          # 12) 计划模式：/plan 与 exit_plan_mode。
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |-
+                    You are in plan mode. Stay in plan mode until the user approves through exit_plan_mode or switches the session mode. A conversational agreement — including an answer to your question — approves nothing; fold it into the plan and submit again.
+
+                    Survey with read-only tools only: workspace(action="status" / "list_pages" / "brief"), page_inspect, symbol_catalog, validate, manual, handbook, and skill. Do not call page_create, page_edit, page_delete, export or operation_rollback, and do not record lesson(action="add").
+
+                    The plan must be drawable as written: page name and type, layout columns and rows in millimetres, every component with library / symbol / variant / device tag, annotation texts, how it will be verified (expected validate verdict, whether red connections appear), and known risks (library gaps, tight pin spacing). Resolve the library contents with symbol_catalog instead of assuming.
+
+                    When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response; do not paste the plan as a reply or ask "should I proceed?" in prose. If review rejects it, incorporate the feedback and present again.
+          # 13) 单条工具结果太长时裁剪；不是上下文压缩。
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          # 14) PTC 执行器：必须最后一行，它把上面所有工具改成程序内 SDK 绑定。
+          - id: tool-executor-ptc
+            name: '@deepseek-ai/dsh-tool-executor-ptc'

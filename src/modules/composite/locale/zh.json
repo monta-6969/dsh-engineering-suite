@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "复合子个体 · 工程调度与白板注入系统",
+    "description": "三预设 + 父级动态注入架构：composite（主控调度与副手）、composite-blank（可写供拼接白板）、composite-ro（物理只读供拼接白板）。设置页可编辑供父级按 ID 拼接的 6 个提示词片段库；内置按需上下文段拼装、120k 检查点自动压缩、Ticket 能力/写域护栏与活性探针。",
+    "detail": "docs/DETAIL.md"
+  }
+}

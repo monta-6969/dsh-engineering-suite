@@ -1,0 +1,133 @@
+/**
+ * 统一宿主 HTTP 信任栅栏与 JSON 响应辅助。
+ *
+ * 供 modules/composite、modules/freecad、modules/sw/preview 三套同源路由共用，
+ * 消除跨插件重复实现的环回与 Origin 校验逻辑。
+ */
+
+export const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost'])
+
+/**
+ * 从 Host / Authority 头提取纯主机名（支持 IPv6 `[::1]:port`）。
+ * @param {unknown} authority
+ * @returns {string}
+ */
+export function hostnameOf(authority) {
+  const value = String(authority ?? '').trim()
+  if (value.startsWith('[')) {
+    const end = value.indexOf(']')
+    return end === -1 ? value : value.slice(1, end).toLowerCase()
+  }
+  const colon = value.indexOf(':')
+  return (colon === -1 ? value : value.slice(0, colon)).toLowerCase()
+}
+
+/**
+ * 第一道准入栅栏：优先询问 DSH 宿主的 `ctx.connection.requestRejection(req)`。
+ * 返回状态码（如 401/403）表示拒绝，`undefined` 表示放行或旧宿主未提供该服务。
+ * @param {any} ctx
+ * @param {import('node:http').IncomingMessage} request
+ * @returns {number | undefined}
+ */
+export function hostRejection(ctx, request) {
+  const connection = ctx?.connection ?? ctx?.get?.('connection')
+  if (!connection || typeof connection.requestRejection !== 'function') return undefined
+  try {
+    const code = connection.requestRejection(request)
+    return typeof code === 'number' ? code : undefined
+  } catch {
+    return 403
+  }
+}
+
+/**
+ * 第二道准入栅栏：校验环回远端地址 + 环回 Host 头 + 同源 Origin。
+ * @param {import('node:http').IncomingMessage} request
+ * @returns {boolean}
+ */
+export function isTrustedLoopback(request) {
+  const remote = String(request?.socket?.remoteAddress ?? '')
+  if (!LOOPBACK_HOSTS.has(remote)) return false
+  const host = request?.headers?.host
+  if (typeof host !== 'string' || !LOOPBACK_HOSTS.has(hostnameOf(host))) return false
+  const origin = request?.headers?.origin
+  if (typeof origin === 'string' && origin.length > 0) {
+    try {
+      if (new URL(origin).host !== host) return false
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
+/**
+ * 组合准入判定：先问宿主，再验环回同源。返回 `undefined` 表示允许，否则返回 HTTP 状态码。
+ * @param {any} ctx
+ * @param {import('node:http').IncomingMessage} request
+ * @returns {number | undefined}
+ */
+export function checkLoopbackAccess(ctx, request) {
+  const rejected = hostRejection(ctx, request)
+  if (rejected !== undefined) return rejected
+  return isTrustedLoopback(request) ? undefined : 403
+}
+
+/**
+ * 统一输出无缓存 JSON 响应。
+ * @param {import('node:http').ServerResponse} response
+ * @param {number} status
+ * @param {unknown} body
+ * @param {Record<string, string>} [extraHeaders]
+ */
+export function writeJson(response, status, body, extraHeaders = {}) {
+  const text = JSON.stringify(body)
+  response.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+    'content-length': Buffer.byteLength(text),
+    ...extraHeaders,
+  })
+  response.end(text)
+}
+
+/**
+ * 读取带字节上限的 JSON 请求体。
+ * @param {import('node:http').IncomingMessage} request
+ * @param {number} [maxBytes]
+ * @returns {Promise<any>}
+ */
+export function readJsonBody(request, maxBytes = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let bytes = 0
+    let done = false
+    const fail = (code, message) => {
+      if (done) return
+      done = true
+      reject(Object.assign(new Error(message), { code }))
+    }
+    request.on('data', (chunk) => {
+      if (done) return
+      bytes += chunk.length
+      if (bytes > maxBytes) {
+        fail('BODY_TOO_LARGE', `请求体超过上限 ${maxBytes} 字节`)
+        return
+      }
+      chunks.push(chunk)
+    })
+    request.on('end', () => {
+      if (done) return
+      done = true
+      const raw = Buffer.concat(chunks).toString('utf8').trim()
+      if (!raw) return resolve({})
+      try {
+        resolve(JSON.parse(raw))
+      } catch {
+        reject(Object.assign(new Error('请求体不是合法 JSON'), { code: 'INVALID_JSON' }))
+      }
+    })
+    request.on('error', (error) => fail('READ_ERROR', error instanceof Error ? error.message : String(error)))
+  })
+}

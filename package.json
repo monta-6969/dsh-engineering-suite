@@ -1,0 +1,90 @@
+{
+  "name": "dsh-engineering-suite",
+  "version": "1.0.0",
+  "description": "工程自动化统一插件包：合并复合子个体调度与双白板（composite / composite-blank / composite-ro）、FreeCAD 实时草稿板（freecad-draft）、SOLIDWORKS 建模与装配及 3D 预览（sw-native / sw-assembly）、EPLAN 电气绘图自动化（eplan）与统一工程账本工作流引擎（spec.json / draft2spec / runner），共享核心库与单一依赖树。",
+  "type": "module",
+  "license": "MIT",
+  "author": "monta-6969",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "engineering-automation",
+    "composite",
+    "freecad",
+    "solidworks",
+    "eplan",
+    "cad",
+    "mcp"
+  ],
+  "os": [
+    "win32"
+  ],
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.2-rc.3 <=0.2.2-rc.5"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./src/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json",
+    "./shared/*.js": "./src/shared/*.js",
+    "./shared/workflow/*.mjs": "./src/shared/workflow/*.mjs",
+    "./modules/composite/*.js": "./src/modules/composite/*.js",
+    "./modules/freecad/*.js": "./src/modules/freecad/*.js",
+    "./modules/sw/preset/*.js": "./src/modules/sw/preset/*.js",
+    "./modules/sw/preview/*.js": "./src/modules/sw/preview/*.js",
+    "./modules/sw/server/*.mjs": "./src/modules/sw/server/*.mjs",
+    "./modules/eplan/preset/*.js": "./src/modules/eplan/preset/*.js",
+    "./modules/eplan/server/*.mjs": "./src/modules/eplan/server/*.mjs"
+  },
+  "files": [
+    "src",
+    "scripts",
+    "locale",
+    "docs",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-sidebar-documentpreview"
+      ]
+    }
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.2.0",
+    "pdfjs-dist": "^4.10.38",
+    "zod": "4.6.7"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-mcp-client": ">=0.2.0-rc.1 <0.3.0-0"
+  },
+  "scripts": {
+    "build:freecad": "node src/modules/freecad/bundle.mjs && node src/modules/freecad/build.mjs",
+    "build:client": "node scripts/build-client.mjs",
+    "build": "npm run build:freecad && npm run build:client",
+    "check": "node src/modules/freecad/bundle.mjs --check && node src/modules/freecad/build.mjs --check && node scripts/build-client.mjs --check",
+    "test:shared": "node --test \"test/*.test.mjs\" \"src/shared/workflow/test.mjs\"",
+    "test:composite": "node --test \"src/modules/composite/test/*.test.mjs\" && node src/modules/composite/dev/self-check-prompt.mjs",
+    "test:freecad": "node --test src/modules/freecad/test.mjs",
+    "test:sw": "node src/modules/sw/test/syntax.mjs && node src/modules/sw/test/transform-rename.mjs && node src/modules/sw/test/plugin-fixes.mjs",
+    "test:eplan": "node --test src/modules/eplan/test/restrict-tools.test.mjs && node src/modules/eplan/test/surface-offline.mjs && node src/modules/eplan/test/nudge-offline.mjs",
+    "test": "npm run test:shared && npm run test:composite && npm run test:freecad && npm run test:sw && npm run test:eplan"
+  }
+}

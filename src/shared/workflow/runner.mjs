@@ -1,0 +1,736 @@
+#!/usr/bin/env node
+/**
+ * 确定性工程进度推进器与机检器：
+ *   status <spec.json>
+ *   next   <spec.json> [--id <id>] [--count <N>] [--checklist <file>] [--write-brief <path>] [--dispatch] [--dry-run] [--preset <preset>]
+ *   mark   <spec.json> <id> <status> [--file <path>] [--metrics <json>] [--note <text>] [--cascade] [--failure-kind <infra|quality>] [--strike]
+ *   check  <spec.json>
+ */
+import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+export const VALID_STATUSES = ['pending', 'in_progress', 'built', 'verified', 'stale', 'blocked'];
+const DONE_STATUSES = new Set(['built', 'verified']);
+const ACTIONABLE_STATUSES = new Set(['stale', 'pending']);
+const EXCLUSIVE_PRESET_GROUPS = new Map([
+  ['sw-native', 'solidworks'],
+  ['sw-assembly', 'solidworks'],
+  ['eplan', 'eplan'],
+]);
+
+function mutexGroupOf(preset) {
+  return EXCLUSIVE_PRESET_GROUPS.get(String(preset || '')) || null;
+}
+
+export function cascadeStale(spec, changedId, opts = {}) {
+  const includeInterfaces = opts.includeInterfaces === true;
+  const now = opts.now || new Date().toISOString();
+  const parts = spec.parts || [];
+  const assemblies = spec.assemblies || [];
+  const partById = new Map(parts.map((p) => [p.id, p]));
+
+  const downstream = new Map();
+  for (const p of parts) {
+    for (const dep of p.deps || []) {
+      if (!downstream.has(dep)) downstream.set(dep, new Set());
+      downstream.get(dep).add(p.id);
+    }
+  }
+  if (includeInterfaces) {
+    for (const iface of spec.interfaces || []) {
+      if (!iface?.a || !iface?.b) continue;
+      if (!downstream.has(iface.a)) downstream.set(iface.a, new Set());
+      if (!downstream.has(iface.b)) downstream.set(iface.b, new Set());
+      downstream.get(iface.a).add(iface.b);
+      downstream.get(iface.b).add(iface.a);
+    }
+  }
+
+  const visited = new Set([changedId]);
+  const queue = [changedId];
+  const cascadedParts = [];
+
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    const nextIds = downstream.get(cur);
+    if (!nextIds) continue;
+    for (const nextId of nextIds) {
+      if (visited.has(nextId)) continue;
+      visited.add(nextId);
+      queue.push(nextId);
+      const depPart = partById.get(nextId);
+      if (!depPart || depPart.category === 'placeholder' || !depPart.cad) continue;
+      if (DONE_STATUSES.has(depPart.cad.status) || depPart.cad.status === 'in_progress') {
+        depPart.cad.status = 'stale';
+        depPart.cad.verify = {
+          ...(depPart.cad.verify || {}),
+          reopened: false,
+          checkedAt: now,
+          notes: `上游 ${changedId} 变更，级联失效`,
+        };
+        cascadedParts.push(nextId);
+      }
+    }
+  }
+
+  const affectedPartSet = new Set([changedId, ...cascadedParts]);
+  const cascadedAssemblies = [];
+  for (const asm of assemblies) {
+    const touchesAffected = (asm.parts || []).some((pid) => affectedPartSet.has(pid));
+    if (!touchesAffected) continue;
+    if (DONE_STATUSES.has(asm.status) || asm.status === 'in_progress') {
+      asm.status = 'stale';
+      asm.verify = {
+        ...(asm.verify || {}),
+        reopened: false,
+        checkedAt: now,
+        notes: `组件变更 (${changedId})，总装级联失效`,
+      };
+      cascadedAssemblies.push(asm.id);
+    }
+  }
+
+  return { cascadedParts, cascadedAssemblies };
+}
+
+function fileSha256Prefix(filePath) {
+  const hash = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+  return hash.slice(0, 12);
+}
+
+export function checkSpec(spec) {
+  const errors = [];
+  const warnings = [];
+  if (!spec || spec.schema !== 'engineering-spec/1') {
+    errors.push(`schema 必须为 "engineering-spec/1"，当前为 ${JSON.stringify(spec?.schema)}`);
+    return { ok: false, errors, warnings };
+  }
+
+  const partIds = new Set();
+  for (const p of spec.parts || []) {
+    if (!p.id) {
+      errors.push('存在缺少 id 的零件');
+      continue;
+    }
+    if (partIds.has(p.id)) errors.push(`零件 id 重复: ${p.id}`);
+    partIds.add(p.id);
+
+    const status = p.cad?.status;
+    if (!VALID_STATUSES.includes(status)) errors.push(`零件 ${p.id} 状态非法: ${status}`);
+    if (p.category !== 'placeholder' && (!Array.isArray(p.dims_mm) || p.dims_mm.length === 0)) {
+      errors.push(`零件 ${p.id} 缺少 dims_mm`);
+    }
+    if (status === 'verified') {
+      if (p.cad?.verify?.reopened !== true) errors.push(`零件 ${p.id} 标为 verified 但缺少 reopened: true`);
+      if (typeof p.cad?.verify?.interference_mm3 === 'number' && p.cad.verify.interference_mm3 > 0) {
+        errors.push(`零件 ${p.id} 干涉 ${p.cad.verify.interference_mm3} > 0，不得为 verified`);
+      }
+    }
+  }
+
+  for (const p of spec.parts || []) {
+    for (const dep of p.deps || []) {
+      if (!partIds.has(dep)) errors.push(`零件 ${p.id} 的依赖 "${dep}" 不存在`);
+    }
+  }
+
+  for (const iface of spec.interfaces || []) {
+    if (!partIds.has(iface.a) || !partIds.has(iface.b)) {
+      errors.push(`接口 ${iface.id || '?'} 引用不存在的零件: ${iface.a} <-> ${iface.b}`);
+    }
+  }
+
+  const asmIds = new Set();
+  for (const asm of spec.assemblies || []) {
+    if (!asm.id) {
+      errors.push('存在缺少 id 的装配');
+      continue;
+    }
+    if (asmIds.has(asm.id)) errors.push(`装配 id 重复: ${asm.id}`);
+    asmIds.add(asm.id);
+    if (!VALID_STATUSES.includes(asm.status)) errors.push(`装配 ${asm.id} 状态非法: ${asm.status}`);
+    for (const pid of asm.parts || []) {
+      if (!partIds.has(pid)) errors.push(`装配 ${asm.id} 引用不存在的零件: ${pid}`);
+    }
+    if (asm.status === 'verified') {
+      if (asm.verify?.reopened !== true) errors.push(`装配 ${asm.id} 标为 verified 但缺少 reopened: true`);
+      if (typeof asm.verify?.interference_mm3 === 'number' && asm.verify.interference_mm3 > 0) {
+        errors.push(`装配 ${asm.id} 干涉 ${asm.verify.interference_mm3} > 0，不得为 verified`);
+      }
+    }
+  }
+
+  const elecIds = new Set();
+  for (const e of spec.electrical || []) {
+    if (!e.id) errors.push('存在缺少 id 的电气条目');
+    else if (elecIds.has(e.id)) errors.push(`电气条目 id 重复: ${e.id}`);
+    elecIds.add(e.id);
+    if (e.partId && !partIds.has(e.partId)) warnings.push(`电气条目 ${e.id} 关联零件 ${e.partId} 不在 parts 中`);
+  }
+
+  for (const m of spec.requirements?.metrics || []) {
+    if (m.mandatory && !spec.assemblies?.some((a) => a.status === 'verified')) {
+      warnings.push(`强制验收项 ${m.id} (${m.text}) 尚未经已验证总装闭环`);
+    }
+  }
+
+  return { ok: errors.length === 0, errors, warnings };
+}
+
+export function pickNextTasks(spec, opts = {}) {
+  const count = Number.isInteger(opts.count) && opts.count > 0 ? opts.count : 1;
+  const excludeIds = new Set(Array.isArray(opts.excludeIds) ? opts.excludeIds : []);
+  const busyMutex = new Set();
+  for (const preset of Array.isArray(opts.activePresets) ? opts.activePresets : []) {
+    const group = mutexGroupOf(preset);
+    if (group) busyMutex.add(group);
+  }
+  const parts = spec.parts || [];
+  const assemblies = spec.assemblies || [];
+  const partById = new Map(parts.map((p) => [p.id, p]));
+
+  for (const p of parts) {
+    if (p.category !== 'placeholder' && p.cad?.status === 'in_progress') {
+      const group = mutexGroupOf(p.cad?.preset || 'sw-native');
+      if (group) busyMutex.add(group);
+    }
+  }
+  for (const asm of assemblies) {
+    if (asm.status === 'in_progress') {
+      const group = mutexGroupOf(asm.preset || 'sw-assembly');
+      if (group) busyMutex.add(group);
+    }
+  }
+
+  if (opts.id) {
+    const single = pickNextTask(spec, opts);
+    if (single.kind === 'part' || single.kind === 'assembly') return { kind: 'tasks', tasks: [single], skippedByMutex: [] };
+    return { kind: single.kind, reason: single.reason, tasks: [], skippedByMutex: [] };
+  }
+
+  const isDepReady = (depId) => {
+    const dep = partById.get(depId);
+    if (!dep) return false;
+    if (dep.category === 'placeholder') return true;
+    return DONE_STATUSES.has(dep.cad?.status);
+  };
+
+  const selected = [];
+  const skippedByMutex = [];
+  const pickedMutex = new Set(busyMutex);
+
+  const tryPick = (task) => {
+    if (selected.length >= count) return;
+    if (excludeIds.has(task.item.id)) return;
+    const group = mutexGroupOf(task.preset);
+    if (group && pickedMutex.has(group)) {
+      skippedByMutex.push({ id: task.item.id, preset: task.preset, mutex: group });
+      return;
+    }
+    if (group) pickedMutex.add(group);
+    selected.push(task);
+  };
+
+  for (const targetStatus of ['stale', 'pending']) {
+    for (const p of parts) {
+      if (p.category === 'placeholder') continue;
+      if (p.cad?.status !== targetStatus) continue;
+      const deps = p.deps || [];
+      if (deps.every(isDepReady)) {
+        tryPick({ kind: 'part', item: p, preset: opts.preset || p.cad?.preset || 'sw-native' });
+      }
+    }
+  }
+
+  const remainingParts = parts.filter((p) => p.category !== 'placeholder' && !DONE_STATUSES.has(p.cad?.status));
+  if (remainingParts.length === 0) {
+    for (const targetStatus of ['stale', 'pending']) {
+      for (const asm of assemblies) {
+        if (asm.status === targetStatus) {
+          tryPick({ kind: 'assembly', item: asm, preset: opts.preset || asm.preset || 'sw-assembly' });
+        }
+      }
+    }
+  }
+
+  if (selected.length > 0) {
+    return { kind: 'tasks', tasks: selected, skippedByMutex };
+  }
+
+  const fallback = pickNextTask(spec, opts);
+  if (skippedByMutex.length > 0) {
+    return {
+      kind: 'blocked',
+      reason: `全部就绪项均受单实例互斥锁占用: ${skippedByMutex.map((s) => `${s.id}(${s.mutex})`).join(', ')}`,
+      tasks: [],
+      skippedByMutex,
+    };
+  }
+  return { kind: fallback.kind, reason: fallback.reason, tasks: [], skippedByMutex: [] };
+}
+
+export function pickNextTask(spec, opts = {}) {
+  const parts = spec.parts || [];
+  const assemblies = spec.assemblies || [];
+  const partById = new Map(parts.map((p) => [p.id, p]));
+
+  if (opts.id) {
+    const p = partById.get(opts.id);
+    if (p) return { kind: 'part', item: p, preset: opts.preset || p.cad?.preset || 'sw-native' };
+    const asm = assemblies.find((a) => a.id === opts.id);
+    if (asm) return { kind: 'assembly', item: asm, preset: opts.preset || asm.preset || 'sw-assembly' };
+    return { kind: 'none', reason: `找不到对象 ${opts.id}` };
+  }
+
+  const isDepReady = (depId) => {
+    const dep = partById.get(depId);
+    if (!dep) return false;
+    if (dep.category === 'placeholder') return true;
+    return DONE_STATUSES.has(dep.cad?.status);
+  };
+
+  // Prioritize stale before pending, preserving order
+  for (const targetStatus of ['stale', 'pending']) {
+    for (const p of parts) {
+      if (p.category === 'placeholder') continue;
+      if (p.cad?.status !== targetStatus) continue;
+      const deps = p.deps || [];
+      if (deps.every(isDepReady)) {
+        return { kind: 'part', item: p, preset: opts.preset || p.cad?.preset || 'sw-native' };
+      }
+    }
+  }
+
+  // Check if parts are still unfinished due to in_progress / blocked / dependency cycle
+  const remainingParts = parts.filter((p) => p.category !== 'placeholder' && !DONE_STATUSES.has(p.cad?.status));
+  if (remainingParts.length === 0) {
+    for (const targetStatus of ['stale', 'pending']) {
+      const asm = assemblies.find((a) => a.status === targetStatus);
+      if (asm) return { kind: 'assembly', item: asm, preset: opts.preset || asm.preset || 'sw-assembly' };
+    }
+    const unfinishedAsm = assemblies.filter((a) => !DONE_STATUSES.has(a.status));
+    if (unfinishedAsm.length === 0) return { kind: 'done', reason: '全部非占位零件与装配均已 built/verified' };
+    return {
+      kind: 'blocked',
+      reason: `装配未就绪: ${unfinishedAsm.map((a) => `${a.id}(${a.status})`).join(', ')}`,
+    };
+  }
+
+  const blockedOrActive = remainingParts.map((p) => {
+    const unmet = (p.deps || []).filter((d) => !isDepReady(d));
+    return `${p.id}[${p.cad?.status}${unmet.length ? ` 等:${unmet.join(',')}` : ''}]`;
+  });
+  return {
+    kind: 'blocked',
+    reason: `当前无依赖就绪的 pending/stale 零件（剩余 ${remainingParts.length} 件）: ${blockedOrActive.slice(0, 6).join('; ')}`,
+  };
+}
+
+export function buildTaskSlice(spec, task, opts = {}) {
+  const item = task.item;
+  const specPath = opts.specPath || 'spec.json';
+  const rootDir =
+    spec?.project?.rootDir && spec.project.rootDir !== '.'
+      ? spec.project.rootDir
+      : path.dirname(specPath);
+  const resolveTarget = (rel) =>
+    rel ? (path.isAbsolute(rel) ? rel : path.join(rootDir, rel)) : '';
+
+  if (task.kind === 'part') {
+    const relatedInterfaces = (spec.interfaces || [])
+      .filter((iface) => iface.a === item.id || iface.b === item.id)
+      .slice(0, 12);
+    return {
+      kind: 'part',
+      id: item.id,
+      label: item.label || item.id,
+      desc: item.desc || '',
+      preset: task.preset,
+      category: item.category || 'custom',
+      shape: item.shape || 'box',
+      dims_mm: item.dims_mm || [],
+      at_mm: item.at_mm || [0, 0, 0],
+      rot_deg: item.rot_deg || [0, 0, 0],
+      material: item.material ?? null,
+      features: item.features || [],
+      deps: item.deps || [],
+      interfaces: relatedInterfaces,
+      targetFile: resolveTarget(item.cad?.targetFile),
+      acceptance: item.acceptance || {},
+    };
+  }
+
+  const partById = new Map((spec.parts || []).map((p) => [p.id, p]));
+  const components = (item.parts || []).map((pid) => {
+    const p = partById.get(pid);
+    return {
+      id: pid,
+      label: p?.label || pid,
+      path: resolveTarget(p?.cad?.targetFile),
+      status: p?.cad?.status || 'pending',
+      at_mm: p?.at_mm || [0, 0, 0],
+      rot_deg: p?.rot_deg || [0, 0, 0],
+      dims_mm: p?.dims_mm || [],
+    };
+  });
+  return {
+    kind: 'assembly',
+    id: item.id,
+    label: item.label || item.id,
+    preset: task.preset,
+    targetFile: resolveTarget(item.targetFile),
+    components,
+    mates: item.mates || [],
+    interfaces: (spec.interfaces || []).slice(0, 32),
+  };
+}
+
+export function buildBrief(spec, task, opts = {}) {
+  const item = task.item;
+  const specPath = opts.specPath || 'spec.json';
+  const rootDir = spec?.project?.rootDir && spec.project.rootDir !== '.' ? spec.project.rootDir : path.dirname(specPath);
+  const targetRel = task.kind === 'part' ? item.cad?.targetFile : item.targetFile;
+  const targetPath = targetRel ? (path.isAbsolute(targetRel) ? targetRel : path.join(rootDir, targetRel)) : '';
+  const checklist = opts.checklist
+    ? path.isAbsolute(opts.checklist)
+      ? opts.checklist
+      : fs.existsSync(path.join(__dirname, 'checklists', opts.checklist))
+        ? path.join(__dirname, 'checklists', opts.checklist)
+        : path.join(path.resolve(__dirname, '..', '清单'), opts.checklist)
+    : '无';
+
+  const dims =
+    task.kind === 'part'
+      ? `dims=${(item.dims_mm || []).join('x')}mm`
+      : `组件=${(item.parts || []).length}件`;
+  const checkRule =
+    task.kind === 'part'
+      ? `${dims}；保存关闭重开回读实体/体积/包围盒，干涉=0`
+      : `${dims}；按配合装配，关闭重开读组件数，干涉=0`;
+
+  const lines = [
+    `角色：纯执行手（${task.preset}）`,
+    `对象：${item.id} ${String(item.label || '').slice(0, 28)}`,
+    `规格：${specPath}`,
+    `写入：${targetPath}`,
+    `判据：${checkRule}`,
+    `清单：${checklist}｜回报：DONE/BLOCKED+实测+SHA256`,
+  ];
+  let brief = lines.join('\n');
+  if (brief.length > 500) {
+    // Compact paths when absolute workspace paths exceed 500 chars
+    const shortSpec = path.basename(specPath);
+    const shortTarget = targetRel || path.basename(targetPath);
+    const shortChecklist = opts.checklist ? path.basename(String(opts.checklist)) : '无';
+    brief = [
+      `角色：纯执行手（${task.preset}）`,
+      `对象：${item.id} ${String(item.label || '').slice(0, 20)}`,
+      `规格：${shortSpec}（项目根 ${path.basename(rootDir)}）`,
+      `写入：${shortTarget}`,
+      `判据：${checkRule}`,
+      `清单：${shortChecklist}｜回报：DONE/BLOCKED+实测+SHA256`,
+    ].join('\n');
+  }
+  return brief.slice(0, 500);
+}
+
+export function markItem(spec, id, status, opts = {}) {
+  if (!VALID_STATUSES.includes(status)) {
+    throw new Error(`非法状态 "${status}"，允许: ${VALID_STATUSES.join(', ')}`);
+  }
+  const now = opts.now || new Date().toISOString();
+  const metrics = opts.metrics && typeof opts.metrics === 'object' ? opts.metrics : null;
+  let targetObj = null;
+  let holder = null;
+
+  const part = (spec.parts || []).find((p) => p.id === id);
+  if (part) {
+    targetObj = part;
+    holder = part.cad;
+  } else {
+    const asm = (spec.assemblies || []).find((a) => a.id === id);
+    if (asm) {
+      targetObj = asm;
+      holder = asm;
+    }
+  }
+  if (!targetObj) throw new Error(`在 spec.json 中找不到零件或装配 "${id}"`);
+
+  const nextVerify = { ...(holder.verify || {}), ...(metrics || {}) };
+  if (status === 'verified') {
+    if (nextVerify.reopened !== true) {
+      throw new Error(`拒绝将 ${id} 标为 verified：必须提供 reopened: true 的关闭重开回读证据`);
+    }
+    if (typeof nextVerify.interference_mm3 === 'number' && nextVerify.interference_mm3 > 0) {
+      throw new Error(`拒绝将 ${id} 标为 verified：interference_mm3=${nextVerify.interference_mm3} > 0`);
+    }
+  }
+
+  const prevStatus = holder.status;
+  const prevSha = holder.sha256 || null;
+
+  if (opts.file) {
+    const abs = path.resolve(opts.file);
+    if (!fs.existsSync(abs)) throw new Error(`指定的产物文件不存在: ${abs}`);
+    holder.sha256 = fileSha256Prefix(abs);
+  }
+
+  const failureKind = opts.failureKind === 'infra' || opts.failureKind === 'quality' ? opts.failureKind : null;
+  if (DONE_STATUSES.has(status)) {
+    holder.strikes = 0;
+    holder.lastFailureKind = null;
+  } else if (failureKind) {
+    holder.lastFailureKind = failureKind;
+    if (failureKind === 'quality' || opts.incrementStrike === true) {
+      holder.strikes = (Number.isInteger(holder.strikes) ? holder.strikes : 0) + 1;
+    }
+  } else if (opts.incrementStrike === true) {
+    holder.strikes = (Number.isInteger(holder.strikes) ? holder.strikes : 0) + 1;
+  }
+
+  holder.status = status;
+  nextVerify.checkedAt = now;
+  if (opts.note) nextVerify.notes = String(opts.note);
+  holder.verify = nextVerify;
+
+  const shaChangedOnVerified =
+    Boolean(part && prevStatus === 'verified' && prevSha && holder.sha256 && holder.sha256 !== prevSha);
+  const shouldCascade =
+    Boolean(part) && (opts.cascade === true || status === 'stale' || shaChangedOnVerified);
+  const cascaded = shouldCascade
+    ? cascadeStale(spec, id, { includeInterfaces: opts.includeInterfaces === true, now })
+    : { cascadedParts: [], cascadedAssemblies: [] };
+
+  spec.project.updatedAt = now;
+  spec.history = Array.isArray(spec.history) ? spec.history : [];
+  const cascadeDetail =
+    cascaded.cascadedParts.length || cascaded.cascadedAssemblies.length
+      ? ` cascade=[${[...cascaded.cascadedParts, ...cascaded.cascadedAssemblies].join(',')}]`
+      : '';
+  const failureDetail = failureKind ? ` failureKind=${failureKind} strikes=${holder.strikes ?? 0}` : '';
+  spec.history.push({
+    at: now,
+    action: 'mark',
+    target: id,
+    detail: `status=${status}${holder.sha256 ? ` sha256=${holder.sha256}` : ''}${failureDetail}${cascadeDetail}${opts.note ? ` (${opts.note})` : ''}`,
+  });
+  return spec;
+}
+
+function summarize(spec) {
+  const counts = {};
+  for (const s of VALID_STATUSES) counts[s] = 0;
+  let placeholders = 0;
+  for (const p of spec.parts || []) {
+    if (p.category === 'placeholder') {
+      placeholders += 1;
+      continue;
+    }
+    counts[p.cad?.status || 'pending'] = (counts[p.cad?.status || 'pending'] || 0) + 1;
+  }
+  const asmSummary = (spec.assemblies || []).map((a) => `${a.id}:${a.status}`).join(', ');
+  const next = pickNextTask(spec);
+  return { counts, placeholders, asmSummary, next };
+}
+
+function parseCli(argv) {
+  const cmd = argv[0];
+  const pos = [];
+  const flags = {};
+  for (let i = 1; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const k = a.slice(2);
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('--')) {
+        flags[k] = next;
+        i += 1;
+      } else {
+        flags[k] = true;
+      }
+    } else {
+      pos.push(a);
+    }
+  }
+  return { cmd, pos, flags };
+}
+
+function findDshm(specDir) {
+  const which = spawnSync('where.exe', ['dshm'], { encoding: 'utf8' });
+  if (which.status === 0 && which.stdout.trim()) return which.stdout.trim().split(/\r?\n/)[0];
+  const fallback = path.resolve(__dirname, '..', '..', 'dsh插件', 'dsh-codex 桥接', '启动.cmd');
+  if (fs.existsSync(fallback)) return fallback;
+  return null;
+}
+
+function main() {
+  const { cmd, pos, flags } = parseCli(process.argv.slice(2));
+  if (!cmd || pos.length < 1) {
+    console.error('用法: node runner.mjs <status|next|mark|check> <spec.json> [参数...]');
+    process.exit(2);
+  }
+  const specPath = path.resolve(pos[0]);
+  const spec = JSON.parse(fs.readFileSync(specPath, 'utf8'));
+
+  if (cmd === 'status') {
+    const { counts, placeholders, asmSummary, next } = summarize(spec);
+    const totalActive = (spec.parts || []).length - placeholders;
+    console.log(`项目: ${spec.project?.name} (${spec.project?.id}) | 更新: ${spec.project?.updatedAt}`);
+    console.log(`零件(${totalActive} 实体 + ${placeholders} 占位): ` + VALID_STATUSES.map((s) => `${s}=${counts[s]}`).join(' '));
+    console.log(`装配: ${asmSummary || '无'} | 电气: ${(spec.electrical || []).length} 项`);
+    if (next.kind === 'part' || next.kind === 'assembly') {
+      console.log(`下一项: [${next.preset}] ${next.item.id} ${next.item.label}`);
+    } else {
+      console.log(`下一项: ${next.reason}`);
+    }
+    return;
+  }
+
+  if (cmd === 'check') {
+    const res = checkSpec(spec);
+    if (res.warnings.length) {
+      console.log(`警告 (${res.warnings.length}):`);
+      for (const w of res.warnings.slice(0, 10)) console.log(`  - ${w}`);
+      if (res.warnings.length > 10) console.log(`  ... 另有 ${res.warnings.length - 10} 条`);
+    }
+    if (!res.ok) {
+      console.error(`失败 (${res.errors.length} 项错误):`);
+      for (const e of res.errors) console.error(`  ✗ ${e}`);
+      process.exit(1);
+    }
+    console.log(`检查通过: parts=${(spec.parts || []).length}, assemblies=${(spec.assemblies || []).length}, interfaces=${(spec.interfaces || []).length}`);
+    return;
+  }
+
+  if (cmd === 'next') {
+    const count = typeof flags.count === 'string' ? Number.parseInt(flags.count, 10) : 1;
+    if (Number.isInteger(count) && count > 1 && !flags.dispatch) {
+      const batch = pickNextTasks(spec, {
+        count,
+        id: typeof flags.id === 'string' ? flags.id : undefined,
+        preset: typeof flags.preset === 'string' ? flags.preset : undefined,
+      });
+      if (batch.kind === 'done') {
+        console.log(`DONE: ${batch.reason}`);
+        return;
+      }
+      if (batch.kind !== 'tasks' || batch.tasks.length === 0) {
+        console.error(batch.reason || '无就绪任务');
+        process.exit(1);
+      }
+      const briefs = batch.tasks.map((task) => ({
+        id: task.item.id,
+        kind: task.kind,
+        preset: task.preset,
+        brief: buildBrief(spec, task, {
+          specPath,
+          checklist: typeof flags.checklist === 'string' ? flags.checklist : undefined,
+        }),
+      }));
+      console.log(JSON.stringify({ tasks: briefs, skippedByMutex: batch.skippedByMutex }, null, 2));
+      return;
+    }
+
+    const task = pickNextTask(spec, {
+      id: typeof flags.id === 'string' ? flags.id : undefined,
+      preset: typeof flags.preset === 'string' ? flags.preset : undefined,
+    });
+    if (task.kind === 'done') {
+      console.log(`DONE: ${task.reason}`);
+      return;
+    }
+    if (task.kind === 'none' || task.kind === 'blocked') {
+      console.error(task.reason);
+      process.exit(1);
+    }
+    const brief = buildBrief(spec, task, {
+      specPath,
+      checklist: typeof flags.checklist === 'string' ? flags.checklist : undefined,
+    });
+    if (typeof flags['write-brief'] === 'string') {
+      const bp = path.resolve(flags['write-brief']);
+      fs.mkdirSync(path.dirname(bp), { recursive: true });
+      fs.writeFileSync(bp, `${brief}\n`, 'utf8');
+    }
+    console.log(brief);
+
+    if (flags.dispatch) {
+      const dshm = findDshm(path.dirname(specPath));
+      if (!dshm) {
+        console.error('未找到 dshm 或 启动.cmd，无法自动派遣。');
+        process.exit(1);
+      }
+      const safeId = String(task.item.id || 'task').replace(/[^A-Za-z0-9_-]+/g, '-');
+      const briefFile =
+        typeof flags['write-brief'] === 'string'
+          ? path.resolve(flags['write-brief'])
+          : path.join(os.tmpdir(), `brief-${safeId}.md`);
+      if (typeof flags['write-brief'] !== 'string') {
+        fs.writeFileSync(briefFile, `${brief}\n`, 'utf8');
+      }
+      const dshmArgs = [
+        'run',
+        '--preset',
+        task.preset,
+        '--cwd',
+        path.dirname(specPath),
+        '--label',
+        safeId,
+        '--text-file',
+        briefFile,
+        '--no-wait',
+      ];
+      if (flags['dry-run']) {
+        console.log(`[dry-run] "${dshm}" ${dshmArgs.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ')}`);
+        return;
+      }
+      const res = spawnSync(dshm, dshmArgs, {
+        encoding: 'utf8',
+        shell: /\.(cmd|bat)$/i.test(dshm),
+      });
+      if (res.status !== 0) {
+        console.error(res.stderr || res.stdout || `dshm 退出码 ${res.status}`);
+        process.exit(res.status || 1);
+      }
+      console.log(res.stdout.trim());
+    }
+    return;
+  }
+
+  if (cmd === 'mark') {
+    const targetId = pos[1];
+    const nextStatus = pos[2];
+    if (!targetId || !nextStatus) {
+      console.error('用法: node runner.mjs mark <spec.json> <id> <status> [--file <path>] [--metrics <json>] [--note <text>]');
+      process.exit(2);
+    }
+    const metrics = typeof flags.metrics === 'string' ? JSON.parse(flags.metrics) : undefined;
+    markItem(spec, targetId, nextStatus, {
+      file: typeof flags.file === 'string' ? flags.file : undefined,
+      metrics,
+      note: typeof flags.note === 'string' ? flags.note : undefined,
+      cascade: flags.cascade === true,
+      failureKind: typeof flags['failure-kind'] === 'string' ? flags['failure-kind'] : undefined,
+      incrementStrike: flags.strike === true,
+    });
+    const tmp = `${specPath}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(spec, null, 2)}\n`, 'utf8');
+    fs.renameSync(tmp, specPath);
+    console.log(`已更新 ${targetId} -> ${nextStatus}`);
+    return;
+  }
+
+  console.error(`未知子命令: ${cmd}`);
+  process.exit(2);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main();
+}

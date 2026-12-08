@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "dsh-freecad draft",
+    "description": "Describe a part in one line and it grows real teeth, a belt between pulleys, a cam profile: mechanism shapes, mates, bores and bosses, ports, joints and press-fit sleeves, with no part-count cap. Live preview in the right sidebar, four layers (shell / frame / drive / actuator) you can hide one at a time, and every pass writes a .draftboard you can hand over and reopen. Export to STEP / OBJ / 3MF / PLY / STL, import from STL / OBJ / GLB / glTF / 3MF / PLY — an imported model becomes an ordinary part on the board: place it, inspect it, export it again."
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "plugin": {
+    "name": "工程自动化统一套件",
+    "description": "合体复合子个体调度与双白板、FreeCAD 实时草稿板、SOLIDWORKS 建模/装配/3D预览、EPLAN 电气绘图与统一 spec.json 工作流引擎（保留全部 7 个预设分类）。"
+  }
+}

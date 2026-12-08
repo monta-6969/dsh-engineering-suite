@@ -1,0 +1,212 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Engineering Automation Spec",
+  "type": "object",
+  "required": ["schema", "project", "requirements", "assumptions", "decisions", "interfaces", "parts", "assemblies", "electrical", "history"],
+  "properties": {
+    "schema": { "const": "engineering-spec/1" },
+    "project": {
+      "type": "object",
+      "required": ["id", "name", "rootDir", "updatedAt"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "rootDir": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "sourceBoard": { "type": ["string", "null"] }
+      }
+    },
+    "requirements": {
+      "type": "object",
+      "required": ["summary", "taskKind", "delivery", "metrics"],
+      "properties": {
+        "summary": { "type": "string" },
+        "taskKind": { "enum": ["motion", "locate", "manual", "structure"] },
+        "delivery": { "enum": ["concept", "assembly", "manufacturing"] },
+        "envelope_mm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+        "budget_cny": { "type": ["number", "null"] },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "text", "mandatory"],
+            "properties": {
+              "id": { "type": "string" },
+              "text": { "type": "string" },
+              "target": {},
+              "unit": { "type": ["string", "null"] },
+              "tolerance": {},
+              "mandatory": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "assumptions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "item", "value", "status"],
+        "properties": {
+          "id": { "type": "string" },
+          "item": { "type": "string" },
+          "value": {},
+          "unit": { "type": ["string", "null"] },
+          "impact": { "type": "string" },
+          "verifyMethod": { "type": "string" },
+          "status": { "enum": ["open", "confirmed", "waived"] }
+        }
+      }
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "label", "locked"],
+        "properties": {
+          "id": { "type": "string" },
+          "label": { "type": "string" },
+          "rev": { "type": ["number", "string", "null"] },
+          "locked": { "type": "boolean" },
+          "invariants": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "interfaces": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "a", "b", "kind"],
+        "properties": {
+          "id": { "type": "string" },
+          "a": { "type": "string" },
+          "b": { "type": "string" },
+          "kind": { "type": "string" },
+          "notes": { "type": "string" },
+          "critical": { "type": "boolean" }
+        }
+      }
+    },
+    "parts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "label", "category", "dims_mm", "at_mm", "rot_deg", "deps", "cad"],
+        "properties": {
+          "id": { "type": "string" },
+          "label": { "type": "string" },
+          "desc": { "type": "string" },
+          "role": { "type": "string" },
+          "category": { "enum": ["standard", "custom", "placeholder"] },
+          "shape": { "type": "string" },
+          "dims_mm": { "type": "array", "items": { "type": "number" } },
+          "at_mm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "rot_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "features": { "type": "array" },
+          "material": { "type": ["string", "null"] },
+          "process": { "type": ["string", "null"] },
+          "source": {
+            "type": "object",
+            "properties": {
+              "type": { "enum": ["standard", "custom", "buy", "unknown"] },
+              "vendor": { "type": ["string", "null"] },
+              "model": { "type": ["string", "null"] },
+              "ref": { "type": ["string", "null"] },
+              "price_cny": { "type": ["number", "null"] }
+            }
+          },
+          "deps": { "type": "array", "items": { "type": "string" } },
+          "acceptance": {
+            "type": "object",
+            "properties": {
+              "dims_tol_mm": { "type": ["number", "null"] },
+              "volume_mm3": { "type": ["number", "null"] },
+              "notes": { "type": "string" }
+            }
+          },
+          "cad": {
+            "type": "object",
+            "required": ["preset", "targetFile", "status"],
+            "properties": {
+              "preset": { "type": "string" },
+              "targetFile": { "type": "string" },
+              "status": { "enum": ["pending", "in_progress", "built", "verified", "stale", "blocked"] },
+              "sha256": { "type": ["string", "null"] },
+              "geomSig": { "type": ["string", "null"] },
+              "verify": {
+                "type": "object",
+                "properties": {
+                  "reopened": { "type": "boolean" },
+                  "volume_mm3": { "type": ["number", "null"] },
+                  "bbox_mm": { "type": ["array", "null"], "items": { "type": "number" } },
+                  "bodies": { "type": ["number", "null"] },
+                  "interference_mm3": { "type": ["number", "null"] },
+                  "checkedAt": { "type": ["string", "null"] },
+                  "notes": { "type": "string" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "assemblies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "label", "preset", "parts", "targetFile", "status"],
+        "properties": {
+          "id": { "type": "string" },
+          "label": { "type": "string" },
+          "preset": { "type": "string" },
+          "parts": { "type": "array", "items": { "type": "string" } },
+          "mates": { "type": "array" },
+          "targetFile": { "type": "string" },
+          "status": { "enum": ["pending", "in_progress", "built", "verified", "stale", "blocked"] },
+          "sha256": { "type": ["string", "null"] },
+          "verify": {
+            "type": "object",
+            "properties": {
+              "reopened": { "type": "boolean" },
+              "components": { "type": ["number", "null"] },
+              "interference_mm3": { "type": ["number", "null"] },
+              "motionChecked": { "type": "boolean" },
+              "checkedAt": { "type": ["string", "null"] },
+              "notes": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "electrical": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "partId", "label", "kind", "status"],
+        "properties": {
+          "id": { "type": "string" },
+          "partId": { "type": "string" },
+          "label": { "type": "string" },
+          "kind": { "enum": ["motor", "sensor", "switch", "controller", "power"] },
+          "rating": { "type": "string" },
+          "io": { "type": "string" },
+          "eplanTag": { "type": "string" },
+          "status": { "type": "string" }
+        }
+      }
+    },
+    "history": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["at", "action", "target", "detail"],
+        "properties": {
+          "at": { "type": "string" },
+          "action": { "type": "string" },
+          "target": { "type": "string" },
+          "detail": { "type": "string" }
+        }
+      }
+    }
+  }
+}
