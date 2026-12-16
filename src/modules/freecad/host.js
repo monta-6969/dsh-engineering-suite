@@ -444,6 +444,9 @@ export function renderBoard(board, options) {
  */
 import { promises as fs } from 'node:fs'
 import { existsSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { commitFile, snapshot } from '../../shared/workflow/file-commit.mjs'
+const sha256 = (data) => createHash('sha256').update(data).digest('hex')
 import path from 'node:path'
 import os from 'node:os'
 import {
@@ -1173,7 +1176,9 @@ export function digestText(board, paths, options) {
   // 子代理画的板：主代理回读到的是「谁画的」，不然它会以为是自己画的。
   const authored = authorshipText(board)
   if (authored) lines.push(`作者：${authored}`)
-  if (board.workspaceFile) lines.push(`文件：${board.workspaceFile}`)
+  if (board.workspaceSave?.status === 'failed') lines.push('工作区未同步，当前版本仅保存在会话板。')
+  if (board.workspaceSave?.status === 'candidate') lines.push('原稿已保留，本次写入独立候选。')
+  if (board.workspaceFile && board.workspaceSave?.status !== 'failed') lines.push('文件：' + board.workspaceFile)
   if (Array.isArray(board.warnings) && board.warnings.length) {
     lines.push(`注意：${board.warnings.slice(0, 3).join('；')}${board.warnings.length > 3 ? ' …' : ''}`)
   }
@@ -1242,6 +1247,8 @@ export const DRAFT_FILE_OMIT = {
   // 它们描述的是「这块板在这个安装里的位置」，不是「这台机器是什么」。
   rev: '文件头已经把 rev 写成自描述字段了；再抄一份会出现两个版本号，谁对不上都说不清',
   workspaceFile: '这台机器上的绝对路径，进了文件换台机器就是错的',
+  workspaceBinding: '仅用于本机文件归属和写入前的摘要核对',
+  workspaceSave: '本次保存结果仅对本机工作区有效',
   pngHash: '渲染缓存的位置信息，不是板的内容',
   sessionId: '会话 id，跨会话复用会指向一个不相干的会话',
   contributors: '谁改过这块板的记录，属于会话历史不属于板本身',
@@ -1282,10 +1289,32 @@ export function draftFileText(board) {
   return `${JSON.stringify(out, null, 1)}\n`
 }
 
-export async function writeDraftFile(file, text) {
-  await fs.mkdir(path.dirname(file), { recursive: true })
-  await writeAtomic(file, text)
-  return file
+// 旧板没有摘要时，仅允许更新字节与旧版导出完全一致的文件。
+export function saveWorkspaceDraft({ board, previous, dir, cwd, slug }) {
+  const binding = previous?.workspaceBinding
+  const prior = binding?.file || previous?.workspaceFile
+  const owner = sha256(path.resolve(dir))
+  const fresh = cwd ? path.resolve(cwd, 'drafts', slug + '.draftboard') : null
+  let file = prior || fresh
+  if (!file) return { status: 'internal' }
+
+  const text = draftFileText(board)
+  const digest = sha256(text)
+  const validPath = path.isAbsolute(file) && path.extname(file).toLowerCase() === '.draftboard'
+  const disk = validPath ? snapshot(file) : null
+  const matches = prior && disk && (binding
+    ? binding.owner === owner && (binding.file === previous.workspaceFile || previous.workspaceSave?.status === 'failed') &&
+      binding.digest === sha256(disk)
+    : disk.equals(Buffer.from(draftFileText(previous))))
+  const conflict = prior ? !matches : disk !== null
+  if (conflict) {
+    if (!fresh) throw new Error('原稿已变化，缺少另存候选的工作目录')
+    file = fresh.slice(0, -path.extname(fresh).length) + '.candidate-' + randomUUID() + '.draftboard'
+  }
+  commitFile(file, conflict ? null : disk, text)
+  board.workspaceFile = file
+  board.workspaceBinding = { owner, file, digest, rev: board.rev }
+  return { status: conflict ? 'candidate' : 'saved', digest, file }
 }
 
 

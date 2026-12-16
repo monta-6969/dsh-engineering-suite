@@ -82,8 +82,8 @@ const geometry = {
   massProperties: { volume: 24280.7 },
   boundingBox: { size: [60, 120, 6] },
   holes: [
-    { diameter: 42, axisPoint: [0, 30, 0] },
-    { diameter: 42, axisPoint: [0, -30, 0] },
+    { diameter: 42, axisPoint: [0, 30, 0], axisDir: [0, 0, 1] },
+    { diameter: 42, axisPoint: [0, -30, 0], axisDir: [0, 0, -1] },
     { diameter: 5.5, axisPoint: [23, 42, 0] },
     { diameter: 6.6, axisPoint: [-18, 52, 0] },
   ],
@@ -119,7 +119,7 @@ const assemblyRows = evaluateTiers({ tiers: ['assembly'], design, manifest, cadP
 check('零件查装配档 → skipped', assemblyRows[0]?.status === 'skipped', assemblyRows)
 
 const assemblyDesign = { ...design, kind: 'assembly', expectations: { components: 5 } }
-const assemblyPart = evaluateTiers({ tiers: ['assembly'], design: assemblyDesign, manifest, cadPath, cadHash: hashFile(cadPath), geometry: { ...geometry, components: 5, interference: { count: 0 } } })
+const assemblyPart = evaluateTiers({ tiers: ['assembly'], design: assemblyDesign, manifest, cadPath, cadHash: hashFile(cadPath), geometry: { ...geometry, components: 5, interference: { available: true, count: 0 } } })
 check('装配组件数 + 干涉通过', assemblyPart.every((row) => row.status === 'pass'), assemblyPart)
 
 console.log(`\n${pass} passed, ${fail} failed`)

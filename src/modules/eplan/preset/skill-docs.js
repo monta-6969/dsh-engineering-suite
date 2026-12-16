@@ -85,7 +85,7 @@ function readSkillBody(name) {
   return body
 }
 
-/** 清缓存：文件改过之后下一次读能拿到新内容。 */
+/** 清缓存：文件改过之后压缩补注路径下一次读能拿到新内容（已注册的技能正文仍是注册时那一份）。 */
 export function invalidateSkillCache() {
   bodyCache.clear()
 }
@@ -102,7 +102,9 @@ export function apply(ctx) {
         invocation: { modelInvocable: true, userInvocable: true },
         provider: 'eplan',
         resourceBase: { kind: 'directory', path: join(SKILL_ROOT, skill.name) },
-        content: () => readSkillBody(skill.name),
+        // 0.3.x 的 SkillRegistration.content 是字符串：注册时读一次正文（技能文件是静态的，
+        // 改文件后重装载插件即可生效）。传函数会被原样存进定义，模型读到的就是函数源码。
+        content: readSkillBody(skill.name),
       }),
       `eplan: skill ${skill.name}`,
     )

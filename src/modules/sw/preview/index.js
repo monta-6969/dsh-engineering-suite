@@ -9,7 +9,7 @@
  *   POST /sw3d/annotation  标注 upsert / list（GET 等价 list）
  *
  * 约束：
- * - 每个路由自己做信任栅栏（ctx.connection.requestRejection）与方法校验；
+ * - 每个路由自己做信任栅栏（ctx.connection.admit，见 shared/http-guard.js）与方法校验；
  * - 失败只回约定字段（{ok:false,code,message,hint}），不反射任意文件内容，不泄漏堆栈；
  * - 只读写自己的缓存/标注目录（%LOCALAPPDATA%\sw-3d-preview），不修改被预览的原始文件。
  *
@@ -57,6 +57,7 @@ import {
 import { handoffPathFor, writeHandoffFile } from './lib/handoff.js';
 import { findDesignIdForPath } from './lib/paths.js';
 import { readSketchesForPath } from './lib/sketches.js';
+import { hostRejection } from '../../../shared/http-guard.js';
 import {
   MIN_TOKEN_LENGTH,
   createExtConfigSchema,
@@ -489,13 +490,8 @@ function createHandlers(ctx, externalAuth) {
    * 浏览器路径的行为因此与加这段代码之前完全一致。
    */
   function allowTrusted(req, res, routePath) {
-    let rejection;
-    try {
-      rejection = ctx.connection.requestRejection(req);
-    } catch (error) {
-      logError('requestRejection 失败', error);
-      rejection = 403;
-    }
+    // 0.3.x 的 Connection 用 admit() 取代 requestRejection()，统一走 shared/http-guard.js。
+    const rejection = hostRejection(ctx, req);
     if (rejection === undefined) return true;
 
     // —— 原有栅栏失败，才尝试外部旁路 ——
@@ -1227,6 +1223,18 @@ export function apply(ctx, config) {
         ctx.webServer.register({
           kind: 'exact',
           path: routePath,
+          // 0.3.0 的 WebRoute.auth 默认 'required'：宿主会在 handler **之前**用
+          // `webserver/authorize` 裁决（dsh-host-webserver/src/index.ts:636-644,781-782），
+          // 外部进程（Codex CLI / curl / 脚本）没有浏览器凭据，请求在到达 handler 前就被
+          // 401/503 挡掉 —— `ext-token.js` 的 Bearer 旁路会变成死代码。
+          //
+          // 所以这里显式声明 'anonymous'：宿主只放行不认证，信任判定仍然由本插件两道栅栏负责，
+          // 顺序不变（allowTrusted）：
+          //   1) 先 hostRejection()（= Connection.admit：Host/Origin 来源校验 + 凭据认证），
+          //      浏览器同源请求在这里通过，与匿名声明无关；
+          //   2) 第 1 道失败才走 extToken 旁路（默认关闭，配了才放行，且带 scope 判定）。
+          // 删掉第 1 道或把这里换成 'required' 都会让外部访问失效，别改。
+          auth: 'anonymous',
           handler: (req, res) => Promise.resolve(handler(req, res)).catch((error) => fail(res, error)),
         }),
       label,

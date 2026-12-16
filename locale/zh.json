@@ -1,6 +1,6 @@
 {
   "plugin": {
-    "name": "工程自动化统一套件",
-    "description": "合体复合子个体调度与双白板、FreeCAD 实时草稿板、SOLIDWORKS 建模/装配/3D预览、EPLAN 电气绘图与统一 spec.json 工作流引擎（保留全部 7 个预设分类）。"
+    "name": "工程自动化执行底座",
+    "description": "精简工程自动化执行底座：SOLIDWORKS 2026 建模/装配执行手（sw-native / sw-assembly）与共享工作流引擎，使用 dsh-coding-next-preset 的 T3 压缩策略；保留 FreeCAD 与 EPLAN 模块源码并默认停用。"
   }
 }

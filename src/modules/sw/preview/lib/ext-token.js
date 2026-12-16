@@ -2,8 +2,8 @@
  * 外部进程 Bearer token 旁路：配置归一化、定长比较、scope 判定。
  *
  * 为什么需要这条旁路：
- *   /sw3d/* 的信任栅栏是 ctx.connection.requestRejection(req)，它只认浏览器那套
- *   cookie/来源凭据。外部进程（Codex CLI、curl、Node 脚本）拿不到也不该伪造这种
+ *   /sw3d/* 的信任栅栏是 Connection 的准入判定（0.3.x 的 admit()，见 shared/http-guard.js），
+ *   它只认浏览器那套 cookie/来源凭据。外部进程（Codex CLI、curl、Node 脚本）拿不到也不该伪造这种
  *   cookie，于是它们的请求全部被 401 挡掉。这里提供一个**配置驱动**的旁路：
  *   只有显式配置了 extToken 才生效，默认（extToken 为空）行为与没有这段代码逐字节一致。
  *

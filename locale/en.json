@@ -1,6 +1,6 @@
 {
   "plugin": {
     "name": "DSH Engineering Suite",
-    "description": "Unified engineering automation bundle combining Composite Orchestrator & Whiteboards, FreeCAD Live Draft Board, SOLIDWORKS Modeling/Assembly/3D Preview, EPLAN Schematic Automation, and the shared spec.json workflow engine (all 7 presets preserved)."
+    "description": "Lean engineering automation execution base: SOLIDWORKS 2026 modeling/assembly execution hands (sw-native / sw-assembly) plus the shared workflow engine, using the T3 compaction strategy from dsh-coding-next-preset. FreeCAD and EPLAN sources are kept but disabled by default."
   }
 }

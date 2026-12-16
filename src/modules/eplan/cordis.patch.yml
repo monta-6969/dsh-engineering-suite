@@ -186,4 +186,4 @@
                   tailChars: 1024
           # 14) PTC 执行器：必须最后一行，它把上面所有工具改成程序内 SDK 绑定。
           - id: tool-executor-ptc
-            name: '@deepseek-ai/dsh-tool-executor-ptc'
+            name: '@deepseek-ai/dsh-tool-registry-ptc'

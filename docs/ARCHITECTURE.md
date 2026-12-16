@@ -1,5 +1,7 @@
 # 技术架构说明（ARCHITECTURE）
 
+> **2.0.0 说明**：本套件已精简为 `sw-native` / `sw-assembly` 两个默认启用预设，旧 `composite*` 编排模块已移除，FreeCAD / EPLAN 仅保留源码并默认停用。下文部分章节仍包含 1.x 的完整模块描述；2.0 的实际入口与配置以 README 和 `cordis.patch.yml` 为准。
+
 ## 1. 分层总览
 
 `dsh-engineering-suite` 按 **运行时边界** 划分为 5 层：共享基础设施层、统一宿主入口层、统一浏览器客户端层、7 预设隔离作用域层、外部 CAD/ECAD 进程桥接层。

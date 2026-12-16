@@ -3,8 +3,9 @@
  * 确定性草稿转交接规格脚本：把 .draftboard / current.json 转换为 spec.json，
  * 并支持在已有 spec.json 上做无损增量合并（几何变动自动置 stale）。
  */
-import crypto from 'node:crypto';
-import fs from 'node:fs';
+import { cascadeStale, checkSpec } from './runner.mjs';
+import { designRevision } from './cad-evidence.mjs';
+import { assertCurrent, canonicalJson, commitFile, snapshot } from './file-commit.mjs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -41,15 +42,16 @@ export function classifyCategory(part) {
   return 'custom';
 }
 
-export function computeGeomSig(part) {
+export function computeGeomKey(part) {
   const payload = {
     shape: String(part?.shape ?? ''),
     dims_mm: Array.isArray(part?.dims_mm) ? part.dims_mm : numArr(part?.dims ?? part?.extent),
     at_mm: Array.isArray(part?.at_mm) ? part.at_mm : numArr(part?.at, 3, 0),
     rot_deg: Array.isArray(part?.rot_deg) ? part.rot_deg : numArr(part?.rot, 3, 0),
     features: Array.isArray(part?.features) ? part.features : [],
+    detail: part?.detail,
   };
-  return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 12);
+  return canonicalJson(payload);
 }
 
 function extractHostId(obj, partIdSet) {
@@ -166,17 +168,31 @@ export function convertDraftToSpec(board, options = {}) {
   const partIdSet = new Set(rawParts.map((p) => String(p?.id ?? '')).filter(Boolean));
 
   const ifaceMap = new Map();
-  const addIface = (a, b, kind, notes = '', critical = false) => {
+  const addIface = (a, b, kind, notes = '', critical = false, link = {}) => {
+    const resolve = (ref) => {
+      const cut = ref.indexOf('/');
+      if (cut < 0 || partIdSet.has(ref) || !partIdSet.has(ref.slice(0, cut))) return [ref];
+      return [ref.slice(0, cut), ref.slice(cut + 1)];
+    };
+    const [partA, portA] = resolve(a);
+    const [partB, portB] = resolve(b);
+    a = partA;
+    b = partB;
     if (!a || !b || a === b) return;
-    const key = `${a}|${b}|${kind}`;
+    const ports = Object.fromEntries(['aPort', 'bPort', 'portA', 'portB', 'fromPort', 'toPort']
+      .filter(k => link[k] != null).map(k => [k, link[k]]));
+    if (portA) ports.aPort = portA;
+    if (portB) ports.bPort = portB;
+    const key = interfaceKey({ a, b, kind, ...ports });
     if (!ifaceMap.has(key)) {
-      ifaceMap.set(key, { id: `IF-${ifaceMap.size + 1}`, a, b, kind, notes, critical });
+      ifaceMap.set(key, { id: `IF-${ifaceMap.size + 1}`, a, b, kind, notes, critical, ...ports,
+        ...(link.crossed === true ? { crossed: true } : {}) });
     }
   };
 
   for (const link of Array.isArray(board?.links) ? board.links : []) {
     if (!link?.a || !link?.b) continue;
-    addIface(String(link.a), String(link.b), String(link.kind || 'link'), String(link.note || ''), Boolean(link.mech));
+    addIface(String(link.a), String(link.b), String(link.kind || 'link'), String(link.note || ''), Boolean(link.mech), link);
   }
 
   const parts = [];
@@ -201,6 +217,9 @@ export function convertDraftToSpec(board, options = {}) {
       }
     }
 
+    const detail = Object.fromEntries(['teeth', 'starts', 'slots', 'helix', 'ports', 'declaredPorts',
+      'lead', 'hand', 'hole', 'oblique', 'params', 'detail', 'mount', 'insert', 'seat', 'place', 'mountedOn']
+      .filter(key => raw[key] != null).map(key => [key, raw[key]]));
     const partObj = {
       id,
       label,
@@ -212,6 +231,7 @@ export function convertDraftToSpec(board, options = {}) {
       at_mm,
       rot_deg,
       features,
+      ...(Object.keys(detail).length ? { detail } : {}),
       material: raw?.material ?? null,
       process: null,
       source: {
@@ -231,12 +251,12 @@ export function convertDraftToSpec(board, options = {}) {
         preset: 'sw-native',
         targetFile: `${cadDir}/parts/${sanitizeId(id)}.SLDPRT`,
         status: 'pending',
-        sha256: null,
-        geomSig: null,
+        fileStamp: null,
+        geomKey: null,
         verify: defaultVerify(false),
       },
     };
-    partObj.cad.geomSig = computeGeomSig(partObj);
+    partObj.cad.geomKey = computeGeomKey(partObj);
     parts.push(partObj);
 
     const elecText = `${id} ${label}`;
@@ -305,7 +325,7 @@ export function convertDraftToSpec(board, options = {}) {
 
   for (const rel of Array.isArray(design?.relations) ? design.relations : []) {
     if (rel?.a && rel?.b) {
-      addIface(String(rel.a), String(rel.b), String(rel.kind || 'relation'), String(rel.note || ''), true);
+      addIface(String(rel.a), String(rel.b), String(rel.kind || 'relation'), String(rel.note || ''), true, rel);
     }
   }
 
@@ -316,10 +336,10 @@ export function convertDraftToSpec(board, options = {}) {
       label: `${projectName} 总装配`,
       preset: 'sw-assembly',
       parts: asmParts,
-      mates: [...ifaceMap.values()].map((i) => ({ a: i.a, b: i.b, kind: i.kind })),
+      mates: [...ifaceMap.values()].map(({ id, notes, critical, ...mate }) => mate),
       targetFile: `${cadDir}/asm/${projectId}-ASM.SLDASM`,
       status: 'pending',
-      sha256: null,
+      fileStamp: null,
       verify: defaultVerify(true),
     },
   ];
@@ -361,6 +381,35 @@ export function convertDraftToSpec(board, options = {}) {
   };
 }
 
+function interfaceKey(i) {
+  return JSON.stringify([i.a, i.b, i.kind, i.aPort ?? i.portA ?? i.fromPort, i.bPort ?? i.portB ?? i.toPort]);
+}
+
+// 先保留旧编号，再为新增对象按稳定键分配空号。遍历顺序变化不会改掉设备标签。
+function stableRows(previous = [], incoming = [], keyOf, prefix, merge) {
+  const reserved = new Set();
+  const old = new Map();
+  for (const row of previous) {
+    const key = keyOf(row);
+    if (!row.id || reserved.has(row.id) || old.has(key)) throw new Error(prefix + ' 原编号或关联不唯一 ' + row.id);
+    reserved.add(row.id);
+    old.set(key, row);
+  }
+  const keys = incoming.map(keyOf);
+  if (new Set(keys).size !== keys.length) throw new Error(prefix + ' 新数据存在重复关联');
+  const next = new Map();
+  let n = 1;
+  for (const key of keys.filter(k => !old.has(k)).sort()) {
+    while (reserved.has(prefix + n)) n++;
+    next.set(key, prefix + n++);
+  }
+  return incoming.map(row => {
+    const key = keyOf(row);
+    const prev = old.get(key);
+    return prev ? { ...prev, ...merge(prev, row), id: prev.id } : { ...row, id: next.get(key) };
+  });
+}
+
 function mergeById(existingList, incomingList, mergeItemFn) {
   const prevMap = new Map((existingList || []).map((x) => [x.id, x]));
   const result = [];
@@ -374,7 +423,7 @@ function mergeById(existingList, incomingList, mergeItemFn) {
 export function mergeSpec(existing, incoming) {
   const now = incoming?.project?.updatedAt || new Date().toISOString();
   const history = Array.isArray(existing?.history) ? [...existing.history] : [];
-  const staleTargets = [];
+  const changedGeometry = [];
 
   const prevReq = existing?.requirements || {};
   const incReq = incoming?.requirements || {};
@@ -390,28 +439,33 @@ export function mergeSpec(existing, incoming) {
   }
 
   const parts = mergeById(existing?.parts, incoming?.parts, (prev, inc) => {
-    const prevSig = prev?.cad?.geomSig || computeGeomSig(prev);
-    const incSig = inc?.cad?.geomSig || computeGeomSig(inc);
-    const geomChanged = prevSig !== incSig;
+    const prevKey = prev?.cad?.geomKey || computeGeomKey(prev);
+    const incKey = inc?.cad?.geomKey || computeGeomKey(inc);
+    const geomChanged = prevKey !== incKey || computeGeomKey(prev) !== computeGeomKey(inc);
     const prevStatus = prev?.cad?.status || 'pending';
-    let nextCad = {
+    const nextCad = {
+      ...prev.cad,
       ...inc.cad,
+      preset: prev.cad.preset || inc.cad.preset,
       targetFile: prev?.cad?.targetFile || inc.cad.targetFile,
       status: prevStatus,
-      sha256: prev?.cad?.sha256 ?? null,
-      geomSig: incSig,
+      fileStamp: prev?.cad?.fileStamp ?? null,
+      geomKey: incKey,
       verify: prev?.cad?.verify ? { ...prev.cad.verify } : defaultVerify(false),
     };
 
-    if (geomChanged && (prevStatus === 'built' || prevStatus === 'verified')) {
+    if (geomChanged) {
+      nextCad.evidenceVersion = (prev.cad.evidenceVersion || 0) + 1;
+      changedGeometry.push(inc.id);
+    }
+    if (geomChanged && ['built', 'verified', 'in_progress'].includes(prevStatus)) {
       nextCad.status = 'stale';
       nextCad.verify.reopened = false;
-      staleTargets.push(inc.id);
       history.push({
         at: now,
         action: 'stale',
         target: inc.id,
-        detail: `Geometry changed (${prevSig} -> ${incSig}); marked stale`,
+        detail: 'Geometry changed; marked stale',
       });
     }
 
@@ -420,6 +474,7 @@ export function mergeSpec(existing, incoming) {
       material: prev.material ?? inc.material,
       process: prev.process ?? inc.process,
       source: {
+        ...prev.source,
         type: prev?.source?.type && prev.source.type !== 'unknown' ? prev.source.type : inc.source.type,
         vendor: prev?.source?.vendor ?? inc.source.vendor,
         model: prev?.source?.model ?? inc.source.model,
@@ -427,6 +482,7 @@ export function mergeSpec(existing, incoming) {
         price_cny: prev?.source?.price_cny ?? inc.source.price_cny,
       },
       acceptance: {
+        ...prev.acceptance,
         dims_tol_mm: prev?.acceptance?.dims_tol_mm ?? inc.acceptance.dims_tol_mm,
         volume_mm3: prev?.acceptance?.volume_mm3 ?? inc.acceptance.volume_mm3,
         notes: isNonEmpty(prev?.acceptance?.notes) ? prev.acceptance.notes : inc.acceptance.notes,
@@ -444,8 +500,8 @@ export function mergeSpec(existing, incoming) {
     }
   }
   const partById = new Map(parts.map((p) => [p.id, p]));
-  const staleSet = new Set(staleTargets);
-  const cascadeQueue = [...staleTargets];
+  const staleSet = new Set(changedGeometry);
+  const cascadeQueue = [...changedGeometry];
   while (cascadeQueue.length > 0) {
     const cur = cascadeQueue.shift();
     for (const nextId of downstreamMap.get(cur) || []) {
@@ -454,14 +510,14 @@ export function mergeSpec(existing, incoming) {
       if (!depPart || depPart.category === 'placeholder' || !depPart.cad) continue;
       staleSet.add(nextId);
       cascadeQueue.push(nextId);
-      if (depPart.cad.status === 'built' || depPart.cad.status === 'verified') {
+      depPart.cad.evidenceVersion = (depPart.cad.evidenceVersion || 0) + 1;
+      if (['built', 'verified', 'in_progress'].includes(depPart.cad.status)) {
         depPart.cad.status = 'stale';
         depPart.cad.verify = {
           ...(depPart.cad.verify || defaultVerify(false)),
           reopened: false,
           notes: `上游 ${cur} 几何变更，同步级联失效`,
         };
-        staleTargets.push(nextId);
         history.push({
           at: now,
           action: 'stale',
@@ -474,11 +530,12 @@ export function mergeSpec(existing, incoming) {
   const assemblies = mergeById(existing?.assemblies, incoming?.assemblies, (prev, inc) => {
     const prevStatus = prev?.status || 'pending';
     const memberChanged =
+      canonicalJson(prev.mates || []) !== canonicalJson(inc.mates || []) ||
       JSON.stringify(prev.parts || []) !== JSON.stringify(inc.parts || []) ||
       (inc.parts || []).some((id) => staleSet.has(id));
     let status = prevStatus;
     const verify = prev?.verify ? { ...prev.verify } : defaultVerify(true);
-    if (memberChanged && (prevStatus === 'built' || prevStatus === 'verified')) {
+    if (memberChanged && ['built', 'verified', 'in_progress'].includes(prevStatus)) {
       status = 'stale';
       verify.reopened = false;
       history.push({
@@ -489,20 +546,22 @@ export function mergeSpec(existing, incoming) {
       });
     }
     return {
+      ...prev,
       ...inc,
+      ...(memberChanged ? { evidenceVersion: (prev.evidenceVersion || 0) + 1 } : {}),
       targetFile: prev.targetFile || inc.targetFile,
       status,
-      sha256: prev.sha256 ?? null,
+      fileStamp: prev.fileStamp ?? null,
       verify,
     };
   });
 
   // Preserve custom assumptions & decisions
-  const assumptions = [...(existing?.assumptions || [])];
-  const existingAssumpItems = new Set(assumptions.map((a) => a.item));
-  for (const a of incoming?.assumptions || []) {
-    if (!existingAssumpItems.has(a.item)) assumptions.push(a);
-  }
+  const previousAssumptions = existing.assumptions || [];
+  const seen = new Set(previousAssumptions.map(a => a.item));
+  const additions = (incoming.assumptions || []).filter(a => !seen.has(a.item));
+  const assumptions = stableRows(previousAssumptions, [...previousAssumptions, ...additions],
+    a => a.item, 'SUP-', prev => prev);
 
   const decisions = mergeById(existing?.decisions, incoming?.decisions, (prev, inc) => ({
     ...prev,
@@ -514,38 +573,26 @@ export function mergeSpec(existing, incoming) {
     if (!decIds.has(d.id)) decisions.push(d);
   }
 
-  const prevElecByPart = new Map((existing?.electrical || []).map((e) => [e.partId, e]));
-  const electrical = (incoming?.electrical || []).map((inc) => {
-    const prev = prevElecByPart.get(inc.partId);
-    if (!prev) return inc;
-    return {
+  const electrical = stableRows(existing.electrical, incoming.electrical, e => e.partId, 'EL-',
+    (prev, inc) => ({
       ...inc,
-      id: prev.id || inc.id,
       rating: isNonEmpty(prev.rating) ? prev.rating : inc.rating,
       io: isNonEmpty(prev.io) ? prev.io : inc.io,
       eplanTag: isNonEmpty(prev.eplanTag) ? prev.eplanTag : inc.eplanTag,
       status: prev.status || inc.status,
-    };
-  });
+    }));
+  const interfaces = stableRows(existing.interfaces, incoming.interfaces, interfaceKey, 'IF-',
+    (prev, inc) => ({ ...inc, notes: isNonEmpty(prev.notes) ? prev.notes : inc.notes, critical: prev.critical || inc.critical }));
 
-  const prevIfaceMap = new Map(
-    (existing?.interfaces || []).map((i) => [`${i.a}|${i.b}|${i.kind}`, i]),
-  );
-  const interfaces = (incoming?.interfaces || []).map((inc) => {
-    const prev = prevIfaceMap.get(`${inc.a}|${inc.b}|${inc.kind}`);
-    return prev
-      ? { ...inc, id: prev.id, notes: isNonEmpty(prev.notes) ? prev.notes : inc.notes, critical: prev.critical || inc.critical }
-      : inc;
-  });
-
-  history.push({
+  const syncLog = {
     at: now,
     action: 'sync',
     target: existing?.project?.id || incoming.project.id,
-    detail: `Merged draftboard (${parts.length} parts, ${staleTargets.length} marked stale)`,
-  });
+    detail: '',
+  };
 
-  return {
+  const merged = {
+    ...existing,
     schema: 'engineering-spec/1',
     project: {
       ...existing?.project,
@@ -571,6 +618,96 @@ export function mergeSpec(existing, incoming) {
     electrical,
     history,
   };
+
+  // 接口、装配目标等也属于证据版本。变化后按原来的依赖关系重新安排验收。
+  for (const obj of [...parts, ...assemblies]) {
+    const holder = obj.cad || obj;
+    if (!['built', 'verified', 'in_progress'].includes(holder.status)) continue;
+    if (designRevision(existing, obj.id) === designRevision(merged, obj.id)) continue;
+    holder.status = 'stale';
+    holder.evidenceVersion = (holder.evidenceVersion || 0) + 1;
+    holder.verify = { ...holder.verify, reopened: false };
+    cascadeStale(merged, obj.id, { now });
+    history.push({ at: now, action: 'stale', target: obj.id, detail: '设计或验收依据变化' });
+  }
+  syncLog.detail = '同步 ' + parts.length + ' 个条目，待复测 ' + parts.filter(p => p.cad.status === 'stale').length + ' 件';
+  history.push(syncLog);
+  return merged;
+}
+
+function sameContent(old, spec) {
+  const withoutLog = ({ history, project: { updatedAt, ...project }, ...rest }) => ({ project, ...rest });
+  return canonicalJson(withoutLog(old)) === canonicalJson(withoutLog(spec));
+}
+
+export function syncDraft(boardPath, specPath, options = {}) {
+  const source = path.resolve(boardPath);
+  const target = path.resolve(specPath);
+  if (!/\.json$/i.test(target) || path.relative(source, target) === '') throw new Error('规格必须另存为独立的 JSON 文件');
+  const before = snapshot(target);
+  const existing = before === null ? null : JSON.parse(before.toString('utf8'));
+  if (before !== null && existing?.schema !== 'engineering-spec/1') throw new Error('拒绝覆盖非工程规格 ' + target);
+  const raw = snapshot(source);
+  if (!raw) throw new Error('未找到草稿 ' + source);
+  const board = JSON.parse(raw.toString('utf8'));
+  if (!Array.isArray(board?.parts) || !board.parts.length || board.parts.some(p => !p?.id)) {
+    throw new Error('草稿缺少有效零件或 ID');
+  }
+  if (existing) {
+    for (const key of ['parts', 'assemblies', 'electrical', 'interfaces', 'assumptions', 'decisions', 'history']) {
+      const rows = existing[key];
+      if (!Array.isArray(rows) || (key !== 'history' && (rows.some(r => !r?.id) || new Set(rows.map(r => r.id)).size !== rows.length))) {
+        throw new Error('请先修复原规格中缺失或重复的条目 ' + key);
+      }
+    }
+    const from = existing.project?.sourceBoard;
+    if (from && path.relative(path.resolve(path.dirname(target), from), source) !== '') {
+      throw new Error('草稿路径与原规格不符，候选方案请用独立规格 ' + from);
+    }
+    if (!existing.project?.id || !Array.isArray(existing.parts) || !Array.isArray(existing.assemblies)) {
+      throw new Error('原规格结构不完整，请先核对来源');
+    }
+    if (existing.project.sourceTitle && existing.project.sourceTitle !== board.title) {
+      throw new Error('草稿标题已变化，请先另存候选并核对来源');
+    }
+    if (!existing.project.sourceTitle && board.title && existing.project.name !== board.title &&
+        (!from || path.basename(from, path.extname(from)) === existing.project.name)) {
+      throw new Error('草稿标题与原项目不符，请另存候选');
+    }
+    if (Number.isFinite(existing.project.sourceRev) && board.rev < existing.project.sourceRev) {
+      throw new Error('草稿版本回退，请另存候选');
+    }
+  }
+  const incoming = convertDraftToSpec(board, {
+    projectName: options.projectName || existing?.project?.name,
+    cadDir: options.cadDir || '20-CAD', rootDir: path.dirname(target), sourceBoard: source,
+  });
+  incoming.project.sourceTitle = board.title || '';
+  incoming.project.sourceRev = board.rev ?? null;
+  incoming.project.sourceBytes = raw.length;
+  let spec = existing ? mergeSpec(existing, incoming) : incoming;
+  const removed = {};
+  const added = {};
+  if (existing) {
+    for (const group of ['parts', 'assemblies', 'electrical', 'interfaces']) {
+      const ids = new Set(spec[group].map(i => i.id));
+      const prevIds = new Set(existing[group].map(i => i.id));
+      const created = [...ids].filter(id => !prevIds.has(id));
+      if (created.length) added[group] = created;
+      const lost = [...prevIds].filter(id => !ids.has(id));
+      if (lost.length) removed[group] = lost;
+    }
+  }
+  const check = checkSpec(spec, { specPath: target });
+  if (!check.ok) throw new Error('候选规格未通过检查 ' + check.errors.join('。'));
+  const review = Object.keys(removed).length ? canonicalJson([before?.length ?? 0, raw.length, board.rev ?? null, removed]) : null;
+  const changed = !existing || !sameContent(existing, spec);
+  if (!changed) spec = existing;
+  if (!options.dryRun && changed) {
+    if (review && options.review !== review) throw new Error('合并将删除对象，请先用 --dry-run 核对差异 ' + JSON.stringify(removed));
+    commitFile(target, before, JSON.stringify(spec, null, 2) + '\n', () => assertCurrent(source, raw));
+  }
+  return { spec, existed: !!existing, check, changed, added, removed, review };
 }
 
 function parseArgs(argv) {
@@ -597,36 +734,26 @@ function parseArgs(argv) {
 function main() {
   const { pos, flags } = parseArgs(process.argv.slice(2));
   if (pos.length < 2) {
-    console.error('用法: node 工作流本体\\工具\\draft2spec.mjs <boardPath> <outSpecPath> [--project <name>] [--cad-dir <relDir>]');
+    console.error('用法: node 工作流本体\\工具\\draft2spec.mjs <boardPath> <outSpecPath> [--project <name>] [--cad-dir <relDir>] [--dry-run] [--review <摘要>]');
     process.exit(2);
   }
   const boardPath = path.resolve(pos[0]);
   const outPath = path.resolve(pos[1]);
-  const board = JSON.parse(fs.readFileSync(boardPath, 'utf8'));
-  const incoming = convertDraftToSpec(board, {
+  const { spec: finalSpec, existed, changed, added, removed, review } = syncDraft(boardPath, outPath, {
     projectName: typeof flags.project === 'string' ? flags.project : undefined,
     cadDir: typeof flags['cad-dir'] === 'string' ? flags['cad-dir'] : '20-CAD',
-    rootDir: path.dirname(outPath),
-    sourceBoard: boardPath,
+    dryRun: Boolean(flags['dry-run']), review: flags.review,
   });
-
-  let finalSpec = incoming;
-  const existed = fs.existsSync(outPath);
-  if (existed) {
-    const existing = JSON.parse(fs.readFileSync(outPath, 'utf8'));
-    finalSpec = mergeSpec(existing, incoming);
-  }
-
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  fs.writeFileSync(outPath, `${JSON.stringify(finalSpec, null, 2)}\n`, 'utf8');
+  if (flags['dry-run']) console.log(JSON.stringify({ changed, added, removed, review }));
+  const action = flags['dry-run'] ? '预演（未写入）' : !changed ? '内容未变' : existed ? '已增量合并' : '已生成';
 
   const counts = {};
   for (const p of finalSpec.parts) counts[p.cad.status] = (counts[p.cad.status] || 0) + 1;
   console.log(
-    `${existed ? '已增量合并' : '已生成'} ${outPath} | 零件 ${finalSpec.parts.length} | 装配 ${finalSpec.assemblies.length} | 电气 ${finalSpec.electrical.length} | 状态 ${JSON.stringify(counts)}`,
+    `${action} ${outPath} | 零件 ${finalSpec.parts.length} | 装配 ${finalSpec.assemblies.length} | 电气 ${finalSpec.electrical.length} | 状态 ${JSON.stringify(counts)}`,
   );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  main();
+  try { main(); } catch (e) { console.error(e.message); process.exitCode = 1; }
 }

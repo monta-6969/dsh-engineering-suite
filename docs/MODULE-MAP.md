@@ -1,5 +1,7 @@
 # 模块与源码定位图（MODULE-MAP）
 
+> **2.0.0 说明**：`src/modules/composite/` 已删除；活跃模块为 `src/modules/sw/`（SW 执行预设与 3D 预览），`src/modules/freecad/` 与 `src/modules/eplan/` 仅保留源码并默认停用。下文关于 composite 的路径已不存在，2.0 实际入口见 README 与 `cordis.patch.yml`。
+
 本手册按 **“要改什么 → 去哪个文件”** 组织，便于快速定位和二次优化。
 
 ## 1. 顶层骨架

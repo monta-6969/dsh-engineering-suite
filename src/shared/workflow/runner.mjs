@@ -5,9 +5,12 @@
  *   next   <spec.json> [--id <id>] [--count <N>] [--checklist <file>] [--write-brief <path>] [--dispatch] [--dry-run] [--preset <preset>]
  *   mark   <spec.json> <id> <status> [--file <path>] [--metrics <json>] [--note <text>] [--cascade] [--failure-kind <infra|quality>] [--strike]
  *   check  <spec.json>
+ *   evidence <spec.json> <id>
  */
 import { spawnSync } from 'node:child_process';
-import crypto from 'node:crypto';
+import { commitFile, snapshot } from './file-commit.mjs';
+import { evidenceFor, fileStamp, getTarget, sameStamp, targetPath, validateEvidence, verifyItem } from './cad-evidence.mjs';
+export { evidenceFor, verifyItem };
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -69,6 +72,7 @@ export function cascadeStale(spec, changedId, opts = {}) {
       if (!depPart || depPart.category === 'placeholder' || !depPart.cad) continue;
       if (DONE_STATUSES.has(depPart.cad.status) || depPart.cad.status === 'in_progress') {
         depPart.cad.status = 'stale';
+        depPart.cad.evidenceVersion = (depPart.cad.evidenceVersion || 0) + 1;
         depPart.cad.verify = {
           ...(depPart.cad.verify || {}),
           reopened: false,
@@ -87,6 +91,7 @@ export function cascadeStale(spec, changedId, opts = {}) {
     if (!touchesAffected) continue;
     if (DONE_STATUSES.has(asm.status) || asm.status === 'in_progress') {
       asm.status = 'stale';
+      asm.evidenceVersion = (asm.evidenceVersion || 0) + 1;
       asm.verify = {
         ...(asm.verify || {}),
         reopened: false,
@@ -100,12 +105,7 @@ export function cascadeStale(spec, changedId, opts = {}) {
   return { cascadedParts, cascadedAssemblies };
 }
 
-function fileSha256Prefix(filePath) {
-  const hash = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
-  return hash.slice(0, 12);
-}
-
-export function checkSpec(spec) {
+export function checkSpec(spec, opts = {}) {
   const errors = [];
   const warnings = [];
   if (!spec || spec.schema !== 'engineering-spec/1') {
@@ -113,6 +113,24 @@ export function checkSpec(spec) {
     return { ok: false, errors, warnings };
   }
 
+  for (const field of ['parts', 'assemblies', 'interfaces', 'electrical', 'assumptions', 'decisions', 'history']) {
+    if (!Array.isArray(spec[field]) || spec[field].some(x => !x || typeof x !== 'object')) errors.push(field + ' 需要对象数组');
+  }
+  if (!spec.project?.id || !Array.isArray(spec.requirements?.metrics)) errors.push('缺少项目 ID 或验收项');
+  if (errors.length) return { ok: false, errors, warnings };
+  const paths = new Map();
+  function checkTarget(id, holder) {
+    try {
+      const file = targetPath(spec, holder, opts.specPath);
+      const key = process.platform === 'win32' ? file.toLowerCase() : file;
+      if (paths.has(key)) errors.push(id + ' 与 ' + paths.get(key) + ' 使用同一目标文件');
+      paths.set(key, id);
+    } catch (e) { errors.push(id + ' ' + e.message); }
+    if (holder?.status === 'verified') {
+      try { verifyItem(spec, id, opts); }
+      catch (e) { errors.push(id + ' 的验收证据无效: ' + e.message + '，登记干涉体积 ' + String(holder.verify?.interference_mm3)); }
+    }
+  }
   const partIds = new Set();
   for (const p of spec.parts || []) {
     if (!p.id) {
@@ -127,12 +145,7 @@ export function checkSpec(spec) {
     if (p.category !== 'placeholder' && (!Array.isArray(p.dims_mm) || p.dims_mm.length === 0)) {
       errors.push(`零件 ${p.id} 缺少 dims_mm`);
     }
-    if (status === 'verified') {
-      if (p.cad?.verify?.reopened !== true) errors.push(`零件 ${p.id} 标为 verified 但缺少 reopened: true`);
-      if (typeof p.cad?.verify?.interference_mm3 === 'number' && p.cad.verify.interference_mm3 > 0) {
-        errors.push(`零件 ${p.id} 干涉 ${p.cad.verify.interference_mm3} > 0，不得为 verified`);
-      }
-    }
+    if (p.category !== 'placeholder' || status === 'verified') checkTarget(p.id, p.cad);
   }
 
   for (const p of spec.parts || []) {
@@ -141,7 +154,10 @@ export function checkSpec(spec) {
     }
   }
 
+  const ifaceIds = new Set();
   for (const iface of spec.interfaces || []) {
+    if (!iface.id || ifaceIds.has(iface.id)) errors.push('接口 id 缺失或重复: ' + iface.id);
+    ifaceIds.add(iface.id);
     if (!partIds.has(iface.a) || !partIds.has(iface.b)) {
       errors.push(`接口 ${iface.id || '?'} 引用不存在的零件: ${iface.a} <-> ${iface.b}`);
     }
@@ -153,18 +169,13 @@ export function checkSpec(spec) {
       errors.push('存在缺少 id 的装配');
       continue;
     }
-    if (asmIds.has(asm.id)) errors.push(`装配 id 重复: ${asm.id}`);
+    if (partIds.has(asm.id) || asmIds.has(asm.id)) errors.push(`装配 id 重复: ${asm.id}`);
     asmIds.add(asm.id);
     if (!VALID_STATUSES.includes(asm.status)) errors.push(`装配 ${asm.id} 状态非法: ${asm.status}`);
     for (const pid of asm.parts || []) {
       if (!partIds.has(pid)) errors.push(`装配 ${asm.id} 引用不存在的零件: ${pid}`);
     }
-    if (asm.status === 'verified') {
-      if (asm.verify?.reopened !== true) errors.push(`装配 ${asm.id} 标为 verified 但缺少 reopened: true`);
-      if (typeof asm.verify?.interference_mm3 === 'number' && asm.verify.interference_mm3 > 0) {
-        errors.push(`装配 ${asm.id} 干涉 ${asm.verify.interference_mm3} > 0，不得为 verified`);
-      }
-    }
+    checkTarget(asm.id, asm);
   }
 
   const elecIds = new Set();
@@ -172,7 +183,7 @@ export function checkSpec(spec) {
     if (!e.id) errors.push('存在缺少 id 的电气条目');
     else if (elecIds.has(e.id)) errors.push(`电气条目 id 重复: ${e.id}`);
     elecIds.add(e.id);
-    if (e.partId && !partIds.has(e.partId)) warnings.push(`电气条目 ${e.id} 关联零件 ${e.partId} 不在 parts 中`);
+    if (!partIds.has(e.partId)) errors.push(`电气条目 ${e.id} 关联零件 ${e.partId} 不在 parts 中`);
   }
 
   for (const m of spec.requirements?.metrics || []) {
@@ -421,7 +432,7 @@ export function buildBrief(spec, task, opts = {}) {
     `规格：${specPath}`,
     `写入：${targetPath}`,
     `判据：${checkRule}`,
-    `清单：${checklist}｜回报：DONE/BLOCKED+实测+SHA256`,
+    `清单：${checklist}｜回报：DONE/BLOCKED+重开实测+新图路径`,
   ];
   let brief = lines.join('\n');
   if (brief.length > 500) {
@@ -435,7 +446,7 @@ export function buildBrief(spec, task, opts = {}) {
       `规格：${shortSpec}（项目根 ${path.basename(rootDir)}）`,
       `写入：${shortTarget}`,
       `判据：${checkRule}`,
-      `清单：${shortChecklist}｜回报：DONE/BLOCKED+实测+SHA256`,
+      `清单：${shortChecklist}｜回报：DONE/BLOCKED+重开实测+新图路径`,
     ].join('\n');
   }
   return brief.slice(0, 500);
@@ -446,41 +457,22 @@ export function markItem(spec, id, status, opts = {}) {
     throw new Error(`非法状态 "${status}"，允许: ${VALID_STATUSES.join(', ')}`);
   }
   const now = opts.now || new Date().toISOString();
-  const metrics = opts.metrics && typeof opts.metrics === 'object' ? opts.metrics : null;
-  let targetObj = null;
-  let holder = null;
-
-  const part = (spec.parts || []).find((p) => p.id === id);
-  if (part) {
-    targetObj = part;
-    holder = part.cad;
-  } else {
-    const asm = (spec.assemblies || []).find((a) => a.id === id);
-    if (asm) {
-      targetObj = asm;
-      holder = asm;
-    }
-  }
-  if (!targetObj) throw new Error(`在 spec.json 中找不到零件或装配 "${id}"`);
-
-  const nextVerify = { ...(holder.verify || {}), ...(metrics || {}) };
-  if (status === 'verified') {
-    if (nextVerify.reopened !== true) {
-      throw new Error(`拒绝将 ${id} 标为 verified：必须提供 reopened: true 的关闭重开回读证据`);
-    }
-    if (typeof nextVerify.interference_mm3 === 'number' && nextVerify.interference_mm3 > 0) {
-      throw new Error(`拒绝将 ${id} 标为 verified：interference_mm3=${nextVerify.interference_mm3} > 0`);
-    }
-  }
-
+  const { part, holder } = getTarget(spec, id);
   const prevStatus = holder.status;
-  const prevSha = holder.sha256 || null;
-
-  if (opts.file) {
-    const abs = path.resolve(opts.file);
-    if (!fs.existsSync(abs)) throw new Error(`指定的产物文件不存在: ${abs}`);
-    holder.sha256 = fileSha256Prefix(abs);
+  const prevStamp = holder.fileStamp || null;
+  let stamp, nextVerify;
+  if (status === 'verified') {
+    // 新报告必须独立满足全部条件，缺项不能从前一版补齐。
+    stamp = validateEvidence(spec, id, opts.metrics, opts);
+    nextVerify = structuredClone(opts.metrics);
+  } else {
+    if (opts.file) stamp = fileStamp(path.resolve(opts.file));
+    nextVerify = { reopened: false };
+    if (status === 'stale' || prevStatus === 'verified' || (stamp && !sameStamp(stamp, prevStamp))) {
+      holder.evidenceVersion = (holder.evidenceVersion || 0) + 1;
+    }
   }
+  if (stamp) holder.fileStamp = stamp;
 
   const failureKind = opts.failureKind === 'infra' || opts.failureKind === 'quality' ? opts.failureKind : null;
   if (DONE_STATUSES.has(status)) {
@@ -500,10 +492,10 @@ export function markItem(spec, id, status, opts = {}) {
   if (opts.note) nextVerify.notes = String(opts.note);
   holder.verify = nextVerify;
 
-  const shaChangedOnVerified =
-    Boolean(part && prevStatus === 'verified' && prevSha && holder.sha256 && holder.sha256 !== prevSha);
+  const fileChangedOnVerified = Boolean(part && ((prevStamp && stamp && !sameStamp(stamp, prevStamp)) ||
+    (prevStatus === 'verified' && status !== 'verified')));
   const shouldCascade =
-    Boolean(part) && (opts.cascade === true || status === 'stale' || shaChangedOnVerified);
+    Boolean(part) && (opts.cascade === true || status === 'stale' || fileChangedOnVerified);
   const cascaded = shouldCascade
     ? cascadeStale(spec, id, { includeInterfaces: opts.includeInterfaces === true, now })
     : { cascadedParts: [], cascadedAssemblies: [] };
@@ -519,8 +511,21 @@ export function markItem(spec, id, status, opts = {}) {
     at: now,
     action: 'mark',
     target: id,
-    detail: `status=${status}${holder.sha256 ? ` sha256=${holder.sha256}` : ''}${failureDetail}${cascadeDetail}${opts.note ? ` (${opts.note})` : ''}`,
+    ...(status === 'verified' ? { batchId: nextVerify.batchId, designRevision: nextVerify.designRevision } : {}),
+    detail: `status=${status}${holder.fileStamp ? ` size=${holder.fileStamp.size}` : ''}${failureDetail}${cascadeDetail}${opts.note ? ` (${opts.note})` : ''}`,
   });
+  return spec;
+}
+
+export function markSpecFile(specPath, id, status, opts = {}) {
+  const before = snapshot(specPath);
+  if (!before) throw new Error('未找到规格 ' + specPath);
+  const spec = JSON.parse(before.toString('utf8'));
+  markItem(spec, id, status, { ...opts, specPath });
+  const check = checkSpec(spec, { specPath });
+  if (!check.ok) throw new Error(check.errors.join('。'));
+  commitFile(specPath, before, JSON.stringify(spec, null, 2) + '\n',
+    status === 'verified' ? () => verifyItem(spec, id, { specPath }) : undefined);
   return spec;
 }
 
@@ -573,11 +578,15 @@ function findDshm(specDir) {
 function main() {
   const { cmd, pos, flags } = parseCli(process.argv.slice(2));
   if (!cmd || pos.length < 1) {
-    console.error('用法: node runner.mjs <status|next|mark|check> <spec.json> [参数...]');
+    console.error('用法: node runner.mjs <status|next|mark|check|evidence> <spec.json> [参数...]');
     process.exit(2);
   }
   const specPath = path.resolve(pos[0]);
-  const spec = JSON.parse(fs.readFileSync(specPath, 'utf8'));
+  const spec = cmd === 'mark' ? null : JSON.parse(fs.readFileSync(specPath, 'utf8'));
+  if (cmd === 'evidence') {
+    console.log(JSON.stringify(evidenceFor(spec, pos[1], { specPath }), null, 2));
+    return;
+  }
 
   if (cmd === 'status') {
     const { counts, placeholders, asmSummary, next } = summarize(spec);
@@ -594,7 +603,7 @@ function main() {
   }
 
   if (cmd === 'check') {
-    const res = checkSpec(spec);
+    const res = checkSpec(spec, { specPath });
     if (res.warnings.length) {
       console.log(`警告 (${res.warnings.length}):`);
       for (const w of res.warnings.slice(0, 10)) console.log(`  - ${w}`);
@@ -711,8 +720,10 @@ function main() {
       console.error('用法: node runner.mjs mark <spec.json> <id> <status> [--file <path>] [--metrics <json>] [--note <text>]');
       process.exit(2);
     }
-    const metrics = typeof flags.metrics === 'string' ? JSON.parse(flags.metrics) : undefined;
-    markItem(spec, targetId, nextStatus, {
+    if (flags['metrics-file'] && flags.metrics) throw new Error('请只提供一份回读记录');
+    const raw = flags['metrics-file'] ? fs.readFileSync(flags['metrics-file'], 'utf8').replace(/^\uFEFF/, '') : flags.metrics;
+    const metrics = typeof raw === 'string' ? JSON.parse(raw) : undefined;
+    markSpecFile(specPath, targetId, nextStatus, {
       file: typeof flags.file === 'string' ? flags.file : undefined,
       metrics,
       note: typeof flags.note === 'string' ? flags.note : undefined,
@@ -720,9 +731,6 @@ function main() {
       failureKind: typeof flags['failure-kind'] === 'string' ? flags['failure-kind'] : undefined,
       incrementStrike: flags.strike === true,
     });
-    const tmp = `${specPath}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify(spec, null, 2)}\n`, 'utf8');
-    fs.renameSync(tmp, specPath);
     console.log(`已更新 ${targetId} -> ${nextStatus}`);
     return;
   }
@@ -732,5 +740,5 @@ function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  main();
+  try { main(); } catch (e) { console.error(e.message); process.exitCode = 1; }
 }

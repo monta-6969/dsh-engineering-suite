@@ -1,27 +1,86 @@
-# dsh-engineering-suite（工程自动化统一套件）
+# dsh-engineering-suite（工程自动化执行底座）
 
-将原有 4 个独立工程插件（`dsh-composite-preset`、`dsh-freecad-draft`、`dsh-sw-preset`、`dsh-eplan`）与 `工作流本体` 引擎合并为单一 DeepSeek Harness（DSH）插件包：
+面向 DeepSeek Harness（DSH）的精简工程自动化执行底座（2.0.0）：由 T3 Code（ACP）唯一主控，套件只保留 SOLIDWORKS 2026 执行手与共享工作流引擎；旧 `composite` 编排层已移除，FreeCAD 与 EPLAN 模块源码保留但在默认配置中停用。
 
-- **保留全部 7 个预设分类**，按工程流水线统一排序（`order 3..9`），零破坏兼容原有预设 ID 与会话。
-- **共享核心库与单一依赖树**：抽取 `src/shared/` 消除跨插件重复代码；合并 `@modelcontextprotocol/server`、`zod`、`pdfjs-dist` 至单一 `package.json`。
-- **单宿主裸名入口 + 确定性合并浏览器包**：一次挂载三套 Web UI（复合片段设置页 + FreeCAD 实时草稿板 + SOLIDWORKS 3D 成果预览）。
+## 默认启用的预设
 
-## 7 个预设分类与工程流水线
+| Order | Preset ID | 名称 | 职责 |
+|---:|---|---|---|
+| 7 | `sw-native` | sw建模自动化 | SOLIDWORKS 2026 零件建模、图纸与交付：单通道稳态 + 170k T3 压缩策略 |
+| 8 | `sw-assembly` | sw装配体自动化 | SOLIDWORKS 2026 装配、配合、干涉检查与交付：单通道稳态 + 170k T3 压缩策略 |
 
-| Order | Preset ID | 名称 | 职责与边界 | 对应模块 |
-|---:|---|---|---|---|
-| 3 | `composite` | 复合子个体 | 只读调度层与个人工程副手；管控 `spec.json` 账本、上下文段拼装、白板 Ticket 动态注入与 Flash/Neon 路由 | `src/modules/composite` |
-| 4 | `composite-blank` | 复合子个体·白板 | 可写供拼接白板；极简外壳，角色规范/片段/能力/`writeScope` 全由父级 Ticket 动态注入 | `src/modules/composite` |
-| 5 | `composite-ro` | 复合子个体·只读白板 | 物理只读供拼接白板；剔除写文件与终端工具签名 + `run_code` 只读护栏 | `src/modules/composite` |
-| 6 | `freecad-draft` | freecad 草稿 | 机械概念与装配实时草稿板（支持右栏 3D 预览、视线同步、跨会话 `board` 与 `create:true` 独立并行子板） | `src/modules/freecad` |
-| 7 | `sw-native` | sw建模自动化 | SOLIDWORKS 2026 原生参数化零件与工程图（直连 MCP + C# SwBridge） | `src/modules/sw` |
-| 8 | `sw-assembly` | sw装配体自动化 | SOLIDWORKS 2026 装配体、配合与位姿变换自动保名 | `src/modules/sw` |
-| 9 | `eplan` | eplan绘图自动化 | EPLAN Electric P8 2.9 电气原理图、录屏摘要、经验手册与技能按需加载 | `src/modules/eplan` |
+两个预设都通过 `dsh-coding-next-preset/t3code-compaction.js` 挂载 170k / 20k / 220k 的 T3 Code（ACP）长会话压缩策略；`dsh-coding-next-preset`（`^0.7.5`）已写入 `dependencies`，安装本套件时会一并安装。
+
+**已停用但保留源码**（默认不挂载）：
+
+- `freecad-draft`：`src/modules/freecad/`
+- `eplan`：`src/modules/eplan/`
+
+如需恢复：在 `cordis.patch.yml` 中把 `engineering-suite-host.config.freecad.enabled` 改为 `true`（FreeCAD），或参照 git 历史 / 模块各自的 `cordis.patch.yml` 恢复 `preset-freecad-draft` / `preset-eplan` 预设行。旧 `composite` / `composite-blank` / `composite-ro` 预设与模块已在 2.0.0 移除；`src/shared/workflow/` 的统一 `spec.json` 工作流引擎仍保留。
+
+## 安装
+
+适用于 Windows 上的 DSH Desktop / `dsh` CLI（DSH `0.3.0-rc.1` / `0.3.0-rc.2`，Node.js `>=22.19.0`；SOLIDWORKS 自动化需本机安装 SOLIDWORKS 2026）。
+
+**方式一：从 GitHub 安装**
+
+```sh
+dsh plugin --profile <profile> add github:monta-6969/dsh-engineering-suite
+```
+
+**方式二：从 Release tarball 安装**
+
+```sh
+dsh plugin --profile <profile> add https://github.com/monta-6969/dsh-engineering-suite/releases/latest/download/dsh-engineering-suite.tgz
+```
+
+**方式三：本地目录联调（`link:`）**
+
+```jsonc
+// <profile>/package.json
+{
+  "dependencies": {
+    "dsh-engineering-suite": "link:D:/path/to/dsh-engineering-suite"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": ["dsh-engineering-suite"]
+    }
+  }
+}
+```
+
+安装后重启宿主，或在「插件」页启用本 bundle。
+
+## 配置
+
+`cordis.patch.yml` 的 `engineering-suite-host` 行支持：
+
+```yaml
+config:
+  freecad:
+    enabled: false      # 改为 true 才挂载 FreeCAD 宿主面
+    autoOpen: false
+  swPreview:
+    extToken: ''
+    extTokenScopes: ['read']
+```
+
+- `freecad.enabled`：是否挂载 `/api/freecad-draft/*` 的 Host 半边；默认 `false`。即使开启，也需按 `src/modules/freecad/cordis.patch.yml` 恢复 `preset-freecad-draft` 才能从界面使用。
+- `swPreview.extToken` / `extTokenScopes`：`/sw3d/*` 3D 成果预览的外部访问令牌配置；默认只读。
+- 两个预设内的 `t3code-compaction` 行来自 `dsh-coding-next-preset`，可按需覆盖 `mode` / `forceCompactTokens` / `turnCompactTokens` / `turnDeltaTokens`。
+
+## 兼容性
+
+- `engines.dsh`：`>=0.3.0-rc.1 <0.4.0-0`；已在 DSH 0.3.0-rc.2 上复核。
+- `engines.node`：`>=22.19.0`。
+- `peerDependencies`：`@deepseek-ai/dsh-mcp-client` `^0.3.0-rc.1`。
+- `dependencies`：`dsh-coding-next-preset` `^0.7.5`（T3 压缩策略）、`@modelcontextprotocol/server`、`pdfjs-dist`、`zod`。
 
 ## 快速命令
 
 ```powershell
-# 安装共享依赖（仅根目录一份 node_modules）
+# 安装依赖（仅根目录一份 node_modules）
 npm install
 
 # 重新生成 FreeCAD 渲染内核 + 统一浏览器包 src/client.js
@@ -30,15 +89,23 @@ npm run build
 # 一致性防漂移检查（meshcodec / freecad client+worker / unified client.js）
 npm run check
 
-# 运行全套离线回归测试（shared + integration + workflow + composite + freecad + sw + eplan）
+# 运行全套离线回归测试（shared + integration + workflow + SW + 保留的 FreeCAD/EPLAN 离线用例）
 npm test
 ```
 
+当前 `npm test` 全部通过。
+
 ## 技术文档导航
 
-| 文档 | 用途 | 适合什么时候看 |
-|---|---|---|
-| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | 总体分层架构、Host/Client/Preset 装配机制、共享库与存储兼容 | 理解全局设计、排查加载/隔离/路由冲突 |
-| [docs/MODULE-MAP.md](./docs/MODULE-MAP.md) | 全仓目录与文件级定位索引（“改什么去哪找”） | 快速定位具体功能或 Bug 所在源码 |
-| [docs/CALL-FLOWS.md](./docs/CALL-FLOWS.md) | 端到端工程调用链路、Ticket 注入、互斥锁与 MCP/Bridge 协议 | 调试跨预设调度、草稿同步、SW/EPLAN 交接 |
-| [docs/OPTIMIZATION-GUIDE.md](./docs/OPTIMIZATION-GUIDE.md) | 已知瓶颈、扩展配方、构建/测试矩阵与排障手册 | 二次开发、新增预设/片段、性能与稳定性优化 |
+| 文档 | 用途 |
+|---|---|
+| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | 总体分层架构、Host/Client/Preset 装配机制、共享库与存储兼容 |
+| [docs/MODULE-MAP.md](./docs/MODULE-MAP.md) | 全仓目录与文件级定位索引（“改什么去哪找”） |
+| [docs/CALL-FLOWS.md](./docs/CALL-FLOWS.md) | 端到端工程调用链路、互斥锁与 MCP/Bridge 协议 |
+| [docs/OPTIMIZATION-GUIDE.md](./docs/OPTIMIZATION-GUIDE.md) | 构建/测试矩阵与排障手册 |
+
+> 2.0.0 说明：上述文档保留 1.x 时期的完整模块描述，其中 `composite*` 与默认启用预设列表已过时；2.0 的实际启用项以本 README 与 `cordis.patch.yml` 为准，源码以 `src/` 为准。
+
+## 许可
+
+[MIT](LICENSE) © monta-6969

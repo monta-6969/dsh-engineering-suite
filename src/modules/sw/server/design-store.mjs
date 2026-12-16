@@ -180,11 +180,56 @@ const close = (a, b, tol = 0.01) => Number.isFinite(a) && Number.isFinite(b) && 
 
 function holeList(geometry) {
   const rows = Array.isArray(geometry?.holes) ? geometry.holes : []
-  return rows.map((hole) => ({
+  return rows.map((hole, index) => ({
+    id: hole?.id ?? index, raw: hole,
     diameter: Number(hole?.diameter ?? NaN),
     at: Array.isArray(hole?.axisPoint) ? hole.axisPoint.slice(0, 2) : (Array.isArray(hole?.at) ? hole.at.slice(0, 2) : null),
     axis: hole?.axisDir ?? hole?.throughAxis ?? null,
   }))
+}
+
+const point = (v, n) => Array.isArray(v) && v.length === n && v.every(Number.isFinite)
+
+// at 是声明平面内的二维孔心。三维轴线上任意一点只在轴垂直于该平面时才可直接投影。
+function projectHoles(holes, axes) {
+  const [x, y, normal] = axes
+  const centers = []
+  for (const { raw, axis, id, diameter } of holes) {
+    let at = raw?.at
+    if (raw?.axisPoint != null || axis != null) {
+      if (!point(axis, 3) || Math.hypot(axis[x], axis[y]) > Math.abs(axis[normal]) * 1e-6 || !axis[normal]) continue
+      if (raw.axisPoint != null) {
+        if (!point(raw.axisPoint, 3)) continue
+        at = [raw.axisPoint[x], raw.axisPoint[y]]
+      }
+    }
+    if (point(at, 2)) centers.push({ id, at, diameter })
+  }
+  return centers
+}
+
+function measurePitch(spec, holes) {
+  const plane = spec?.plane ?? 'XY'
+  const axes = new Map([['XY', [0, 1, 2]], ['XZ', [0, 2, 1]], ['YZ', [1, 2, 0]]]).get(plane)
+  const tolerance = spec?.tolerance ?? spec?.tol ?? 0.05
+  const { a, b, distance } = spec || {}
+  const name = 'pitch.' + [a, b].map(p => point(p, 2) ? p.join(',') : '?').join('-')
+  const row = { tier: 'positions', name, expected: distance ?? null, actual: null, plane,
+    status: 'unmeasured', pass: false, note: '需要有效平面、两组孔心坐标、距离和公差' }
+  if (!axes || !point(a, 2) || !point(b, 2) || !Number.isFinite(distance) || distance <= 0 ||
+      !Number.isFinite(tolerance) || tolerance < 0) return row
+
+  const centers = projectHoles(holes, axes)
+  const find = wanted => centers.filter(({ at }) => close(at[0], wanted[0], 0.05) && close(at[1], wanted[1], 0.05))
+  const left = find(a), right = find(b)
+  if (left.length !== 1 || right.length !== 1 || left[0].id === right[0].id) {
+    return { ...row, note: '无法在指定平面唯一定位两个不同的实测孔' }
+  }
+  const [p, q] = [left[0].at, right[0].at]
+  const actual = Math.hypot(q[0] - p[0], q[1] - p[1])
+  const pass = close(actual, distance, tolerance + 1e-9)
+  return { ...row, status: tierStatus(pass), pass, actual, deviation: actual - distance,
+    tolerance, holes: [left[0], right[0]].map(({ id, at }) => ({ id, at })), note: '由实测孔心计算的中心距 mm' }
 }
 
 /**
@@ -243,26 +288,24 @@ export function evaluateTiers({ tiers, design, manifest, cadPath, cadHash, geome
   if (want.has('positions')) {
     const holes = holeList(geometry)
     const wanted = Array.isArray(expectations?.holePositions) ? expectations.holePositions : []
-    if (wanted.length === 0) {
+    if (wanted.length === 0 && !expectations?.pitches?.length) {
       push('positions', 'positions.holeCenters', false, 'recorded', holes.length, '设计里没有记录孔心位置', true)
     }
+    const centers = projectHoles(holes, [0, 1, 2])
     for (const spec of wanted) {
-      const diameter = Number(spec?.diameter)
-      const at = Array.isArray(spec?.at) ? spec.at.map(Number) : null
-      if (at === null) continue
-      const hit = holes.some((hole) => close(hole.diameter, diameter, 0.05)
-        && Array.isArray(hole.at) && close(hole.at[0], at[0], 0.05) && close(hole.at[1], at[1], 0.05))
-      push('positions', 'positions.Ø' + diameter + '@' + at.join(','), hit, at, hit ? at : null, '孔心容差 0.05mm')
+      const { diameter, at } = spec || {}
+      if (!point(at, 2) || !Number.isFinite(diameter) || diameter <= 0) {
+        push('positions', 'positions.holeCenter', false, 'valid', null, '缺少有效的孔径或目标坐标', true)
+        continue
+      }
+      const hits = centers.filter(hole => close(hole.diameter, diameter, 0.05)
+        && close(hole.at[0], at[0], 0.05) && close(hole.at[1], at[1], 0.05))
+      const unique = hits.length === 1
+      push('positions', 'positions.Ø' + diameter + '@' + at.join(','), unique, at,
+        unique ? hits[0].at : null, '孔心容差 0.05mm', hits.length > 1 || centers.length === 0)
     }
     for (const spec of Array.isArray(expectations?.pitches) ? expectations.pitches : []) {
-      const distance = Number(spec?.distance)
-      const a = Array.isArray(spec?.a) ? spec.a.map(Number) : null
-      const b = Array.isArray(spec?.b) ? spec.b.map(Number) : null
-      if (!Number.isFinite(distance) || a === null || b === null) continue
-      const found = holes.some((ha) => holes.some((hb) => Array.isArray(ha.at) && Array.isArray(hb.at)
-        && close(ha.at[0], a[0], 0.05) && close(ha.at[1], a[1], 0.05)
-        && close(hb.at[0], b[0], 0.05) && close(hb.at[1], b[1], 0.05)))
-      push('positions', 'pitch.' + a.join(',') + '-' + b.join(','), found, distance, found ? distance : null, '孔距/中心距')
+      rows.push(measurePitch(spec, holes))
     }
   }
 
@@ -281,10 +324,12 @@ export function evaluateTiers({ tiers, design, manifest, cadPath, cadHash, geome
       const expected = Number(expectations?.components ?? NaN)
       if (Number.isFinite(expected)) push('assembly', 'assembly.components', components === expected, expected, Number.isFinite(components) ? components : null, '组件数')
       const interference = geometry?.interference
-      if (interference && Number.isFinite(Number(interference.count))) {
-        push('assembly', 'assembly.interference', Number(interference.count) === 0, 0, Number(interference.count), '干涉体积>0 的组件对')
+      const volume = interference?.volumeMm3
+      if (interference?.available === true && Number.isSafeInteger(interference.count) && interference.count >= 0 &&
+          (volume === undefined || (Number.isFinite(volume) && volume >= 0))) {
+        push('assembly', 'assembly.interference', interference.count === 0 && !volume, 0, interference.count, '干涉对数，体积 mm³ ' + (volume ?? '未提供'))
       } else {
-        push('assembly', 'assembly.interference', false, 0, null, '桥接器还没有回干涉结果（未实现，不是通过）', true)
+        push('assembly', 'assembly.interference', false, 0, null, '缺少有效的干涉测量结果', true)
       }
     }
   }

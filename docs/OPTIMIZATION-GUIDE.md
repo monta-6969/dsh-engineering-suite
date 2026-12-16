@@ -1,5 +1,7 @@
 # 优化与二次开发指南（OPTIMIZATION-GUIDE）
 
+> **2.0.0 说明**：`composite` 模块与 `composite*` 预设已移除，FreeCAD / EPLAN 默认停用；下文涉及 composite 的修改流程已不再适用，2.0 实际入口见 README 与 `cordis.patch.yml`。
+
 ## 1. 常见改动与重建流程
 
 ### 修改 FreeCAD 几何/画板前端

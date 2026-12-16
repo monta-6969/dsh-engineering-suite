@@ -119,22 +119,26 @@ function localFacts() {
   return facts
 }
 
-// ── 运行时侦察：走工具注册表的真实分发路径 ───────────────────────────────
+// ── 运行时侦察：能探就探，探不了就明说「未探测」 ───────────────────────────
 //
 // 这里以前读的是 `tools?.mcp__eplan__workspace` —— 那是死代码，也是「EPLAN 明明
 // 就绪却报没就绪」的根因。ctx.tools 是 ToolsService 实例，MCP 工具只以「注册定义」
-// 的形式存在于注册表里，读属性永远是 undefined，于是每一轮都走「没挂上」分支。
-// 真实会话（session-0d24b269）里模型自己去调同一个工具是成功的，返回了
-// ready:true + 项目名 + 当前页，开局却被告知工具不可用，白花几步自证。
+// 的形式存在于注册表里，读属性永远是 undefined。
 //
-// 正确路径是 ToolsService 的两个公开方法（见 @deepseek-ai/dsh-tools 的 index.ts）：
-//   get(name, scope?, toolSet?)        -> ToolDefinition | undefined  // 判断在不在注册表
-//   execute({ calls, signal, ... })    -> ToolBatchResult            // 真正分发一次调用
-// execute() 把调用交给当前作用域选中的执行器（原生或 PTC），返回
-// results[i].result：成功时带 value / content，失败时带 error.info.code。
-// 这条路径不依赖「本轮模型步」，在 agent/pre-step 里可以安全调用；不传 log 就
-// 不会写进会话 —— 侦察是我们替模型做的，不该伪装成模型自己发起的工具调用。
+// 0.3.x 起（升级指南 tool-registry-roots）`ctx.tools.get()/execute()` 只解析「当前
+// 根注册表的条目」，而本预设最后一层是 tool-registry-ptc：PTC 根下只有 run_code 是
+// 直接可调条目，MCP 绑定只能在程序里调用。于是「注册表里查不到」不再等于「没挂上」，
+// 那正是本节要极力避免的假阴性 —— 这种宿主一律报「未探测」（ready:null），让模型
+// 自己调一次 workspace({action:"brief"}) 拿真相。
+//
+// 原生根的宿主仍按老路径侦察（见 @deepseek-ai/dsh-tools 的 index.ts）：
+//   get(name, scope)                  -> ToolDefinition | undefined
+//   execute({ calls, signal, agent }) -> ToolBatchResult
+// 必须传 agent：0.3.x 按 agent 选根，不传就落到「未作用域」的默认根上，查不到预设
+// 自己挂的工具。不传 log 就不会写进会话 —— 侦察是我们替模型做的，不该伪装成模型调用。
 const BRIEF_TOOL = 'mcp__eplan__workspace'
+/** PTC 根下唯一可直接调用的条目；它出现就等于「本作用域用的是 PTC 根」。 */
+const RUN_CODE_TOOL = 'run_code'
 const BRIEF_TIMEOUT_MS = 15000
 const BRIEF_CALL_ID = 'eplan-bootstrap-brief'
 // 会话刚开时 MCP 客户端常常比第一步慢几百毫秒到几秒：注册表里暂时没有工具 ≠ 没挂上。
@@ -200,8 +204,8 @@ function parseBriefValue(result) {
  *   null  —— 插件这一侧探测不出来（没有 API、超时、返回无法解析）。这不代表 EPLAN 没就绪，
  *            渲染时会明说「未探测」，让模型照常调一次，绝不重演假阴性。
  */
-async function runtimeFacts(tools, { mountWaitMs = MOUNT_WAIT_MS } = {}) {
-  const get = typeof tools?.get === 'function' ? (name) => tools.get(name) : null
+async function runtimeFacts(tools, { agent, mountWaitMs = MOUNT_WAIT_MS } = {}) {
+  const get = typeof tools?.get === 'function' ? (name) => tools.get(name, agent) : null
   const execute = typeof tools?.execute === 'function' ? (input) => tools.execute(input) : null
   if (get === null || execute === null) {
     return {
@@ -228,6 +232,21 @@ async function runtimeFacts(tools, { mountWaitMs = MOUNT_WAIT_MS } = {}) {
     }
   }
   if (definition === undefined || definition === null) {
+    // PTC 根下只有 run_code 是直接可调条目，MCP 绑定只在程序里可见：
+    // 查不到 ≠ 没挂上，报「未探测」，把判断交给模型那一次真实调用。
+    let ptcRoot = false
+    try {
+      ptcRoot = get(RUN_CODE_TOOL) !== undefined
+    } catch {
+      ptcRoot = false
+    }
+    if (ptcRoot) {
+      return {
+        ready: null,
+        reason:
+          '插件没能探测：本预设的根注册表是 PTC（只有 run_code 可直接调用），MCP 工具只在程序里可见，注册表里查不到不等于没挂上。直接调 workspace({action:"brief"}) 即可。',
+      }
+    }
     return {
       ready: false,
       code: 'TOOL_NOT_REGISTERED',
@@ -238,12 +257,8 @@ async function runtimeFacts(tools, { mountWaitMs = MOUNT_WAIT_MS } = {}) {
   // 真的分发一次调用。带上超时：MCP 卡住不该把整轮开工拖死。
   //
   // 为什么必须走 tools.execute() 而不是 definition.execute(args, exec)：
-  // 这个预设的最后一层是 tool-executor-ptc。注册表是按「定义」存在的，但分发
-  // 权在执行器手里 —— 在 PTC 模式下，没有 parent 的「模型直呼原生工具名」会被
-  // 直接拒成 UNKNOWN_TOOL（见 pipeline.ts / execute 的约定）。走 execute() 才是
-  // 执行器自己的分发，原生和 PTC 两种模式都成立。
-  // 也不传 agent / log：这次侦察是我们替模型做的，不该进会话、也不受 agent 作用域
-  // 收窄（预设本身可能就注册在 agent 作用域里，传了反而可能查不到工具）。
+  // 分发权在根注册表手里，pipeline / 策略 / 超时都在那条路上；直接调定义会绕过它们。
+  // 也不传 log：这次侦察是我们替模型做的，不该进会话。
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(new Error('brief 超时')), BRIEF_TIMEOUT_MS)
   let batch
@@ -258,6 +273,7 @@ async function runtimeFacts(tools, { mountWaitMs = MOUNT_WAIT_MS } = {}) {
         },
       ],
       signal: controller.signal,
+      ...(agent === undefined ? {} : { agent }),
     })
   } catch (error) {
     return {
@@ -528,7 +544,7 @@ export function apply(ctx) {
 
     let runtime
     try {
-      runtime = inflight.get(key) ?? runtimeFacts(ctx.tools)
+      runtime = inflight.get(key) ?? runtimeFacts(ctx.tools, { agent })
       inflight.set(key, runtime)
       runtime = await runtime
     } catch (error) {

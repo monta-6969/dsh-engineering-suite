@@ -3,6 +3,37 @@
   "title": "Engineering Automation Spec",
   "type": "object",
   "required": ["schema", "project", "requirements", "assumptions", "decisions", "interfaces", "parts", "assemblies", "electrical", "history"],
+  "definitions": {
+    "hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "positive": { "type": "number", "exclusiveMinimum": 0 },
+    "verified": {
+      "if": { "required": ["status"], "properties": { "status": { "const": "verified" } } },
+      "then": {
+        "required": ["sha256", "verify"],
+        "properties": {
+          "sha256": { "$ref": "#/definitions/hash" },
+          "verify": {
+            "type": "object",
+            "required": ["artifactHash", "designRevision", "batchId", "capturedAt", "checkedAt", "reopened", "bodies", "bbox_mm", "volume_mm3", "interference_mm3"],
+            "properties": {
+              "artifactHash": { "$ref": "#/definitions/hash" },
+              "designRevision": { "$ref": "#/definitions/hash" },
+              "batchId": { "type": "string", "minLength": 1 },
+              "capturedAt": { "type": "string", "format": "date-time" },
+              "checkedAt": { "type": "string", "format": "date-time" },
+              "reopened": { "const": true },
+              "bodies": { "type": "integer", "minimum": 1 },
+              "bbox_mm": { "type": "array", "items": { "$ref": "#/definitions/positive" }, "minItems": 3, "maxItems": 3 },
+              "dims_mm": { "type": "array", "items": { "$ref": "#/definitions/positive" } },
+              "volume_mm3": { "$ref": "#/definitions/positive" },
+              "interference_mm3": { "const": 0 },
+              "interferenceAvailable": { "const": true }
+            }
+          }
+        }
+      }
+    }
+  },
   "properties": {
     "schema": { "const": "engineering-spec/1" },
     "project": {
@@ -13,7 +44,10 @@
         "name": { "type": "string" },
         "rootDir": { "type": "string" },
         "updatedAt": { "type": "string" },
-        "sourceBoard": { "type": ["string", "null"] }
+        "sourceBoard": { "type": ["string", "null"] },
+        "sourceTitle": { "type": "string" },
+        "sourceRev": { "type": ["number", "string", "null"] },
+        "sourceHash": { "$ref": "#/definitions/hash" }
       }
     },
     "requirements": {
@@ -103,6 +137,7 @@
           "at_mm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
           "rot_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
           "features": { "type": "array" },
+          "detail": { "type": "object" },
           "material": { "type": ["string", "null"] },
           "process": { "type": ["string", "null"] },
           "source": {
@@ -127,6 +162,7 @@
           "cad": {
             "type": "object",
             "required": ["preset", "targetFile", "status"],
+            "allOf": [{ "$ref": "#/definitions/verified" }],
             "properties": {
               "preset": { "type": "string" },
               "targetFile": { "type": "string" },
@@ -155,6 +191,31 @@
       "items": {
         "type": "object",
         "required": ["id", "label", "preset", "parts", "targetFile", "status"],
+        "allOf": [{ "$ref": "#/definitions/verified" }],
+        "if": { "properties": { "status": { "const": "verified" } } },
+        "then": {
+          "properties": {
+            "verify": {
+              "required": ["components", "dof", "motionChecked", "travel"],
+              "properties": {
+                "components": { "type": "integer", "minimum": 1 },
+                "dof": { "type": "integer", "minimum": 0 },
+                "motionChecked": { "const": true },
+                "travel": {
+                  "type": "array", "minItems": 1,
+                  "items": {
+                    "type": "object", "required": ["id", "actual", "unit"],
+                    "properties": {
+                      "id": { "type": "string", "minLength": 1 },
+                      "actual": { "type": "number" },
+                      "unit": { "type": "string", "minLength": 1 }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "properties": {
           "id": { "type": "string" },
           "label": { "type": "string" },

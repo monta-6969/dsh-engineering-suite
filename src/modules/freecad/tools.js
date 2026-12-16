@@ -23,7 +23,6 @@ import {
   cameraOf,
   describeView,
   digestText,
-  draftFileText,
   draftSlug,
   ensureDirs,
   boardPaths,
@@ -35,7 +34,7 @@ import {
   withBoardLock,
   writeBoard,
   writeDigest,
-  writeDraftFile,
+  saveWorkspaceDraft,
   writeRender,
 } from './host.js'
 import { GAZE_ABSENT, GAZE_SILENT, gazeOf, gazeText, readGazeSync } from './gaze.js'
@@ -442,7 +441,7 @@ function errorValue(error) {
 function textValue(value) {
   if (!value || value.ok !== false) return []
   const error = value.error || {}
-  const lines = [`草稿没有更新：${error.message || '未知错误'}`]
+  const lines = [error.code === 'DRAFT_WORKSPACE' ? error.message : '草稿没有更新：' + (error.message || '未知错误')]
   if (error.code) lines.push(`code=${error.code}${error.field ? ` field=${error.field}` : ''}`)
   return [{ type: 'text', text: lines.join('\n') }]
 }
@@ -1198,60 +1197,38 @@ export function apply(ctx, rawConfig) {
     return { added: merged.prompts.length - before, total: merged.prompts.length, dropped: merged.dropped }
   }
 
-  /**
-   * 提交一版：同步用户原话 → 写会话板 **并且刷新工作区里的 `.draftboard`**。
-   *
-   * R11 实测到的 bug：`.draftboard` 是用户手上唯一能带走的东西，persona 里写着
-   * 「能重开接着做」。但有 **7 处** `writeBoard`、只有 2 处跟着写交付文件——
-   * 而且漏掉的正好是 `draft_design` 那一处。
-   *
-   * 后果很具体：用户登记了意图、认了布局、派了工单，`draft_peek` 里一切正常，
-   * 而**工作区里的文件停在上一版**。第二天拿这个文件接着做，
-   * 拿到的是「这块板还没有登记设计意图」——登记过的东西全没了，
-   * 而且没有任何一处报错：文件看起来是完整的、时间戳也是新的。
-   *
-   * 「哪几处要记得跟着写」这种约定，只要是人记的，就一定会漏一处。
-   * 所以合成一个函数，提交只走这里。
-   *
-   * 返回文件路径（拿不到工作区就返回空串，不抛——`draft` 画得出来就够了，
-   * 文件写不了不该让整次调用失败）。
-   */
+  // 保存会话板与工作区交付文件。失败时不再把上一次的路径当成本次结果。
   const commitBoard = async (dir, board, exec, previous, target) => {
-    // 用户原话先同步：它要进这一版，不能等下一版才到。
-    // 跨会话写入时必须用**板所属会话**来查原话，不能拿调用方会话的 seq-N 往别人板里混写。
-    // `previous` 要传：新板上这个区是空的（applyEdits 不带它），只靠日志补不全。
     const ownerSessionId = boardOwnerId(previous, target)
-    const promptOwner = ownerSessionId ? { sessionId: ownerSessionId } : ownerOf(exec)
-    await syncPrompts(board, promptOwner, previous)
-    let draftFile = previous && typeof previous.workspaceFile === 'string' ? previous.workspaceFile : ''
+    await syncPrompts(board, ownerSessionId ? { sessionId: ownerSessionId } : ownerOf(exec), previous)
     const workdir = ctx.get('workingDirectory')
-    if (!draftFile && (!workdir || typeof workdir.ensure !== 'function' || !exec || !exec.agent)) {
-      board.workspaceFile = undefined
-      await writeBoard(dir, board)
-      return ''
-    }
+    const slug = draftSlug(board.title && board.title !== '未命名草稿'
+      ? board.title : (target?.isCross && target.key) || board.title)
+    delete board.workspaceFile
+    delete board.workspaceBinding
+    delete board.workspaceSave
     try {
-      if (draftFile) {
-        await writeDraftFile(draftFile, draftFileText(board))
-        board.workspaceFile = draftFile
-      } else {
-        const cwd = await workdir.ensure(exec.agent)
-        if (cwd) {
-          const baseSlug =
-            board.title && board.title !== '未命名草稿'
-              ? draftSlug(board.title)
-              : draftSlug((target && target.isCross && target.key) || board.title)
-          draftFile = path.join(cwd, 'drafts', `${baseSlug}.draftboard`)
-          await writeDraftFile(draftFile, draftFileText(board))
-          board.workspaceFile = draftFile
-        }
-      }
-    } catch {
-      draftFile = previous && typeof previous.workspaceFile === 'string' ? previous.workspaceFile : ''
-      board.workspaceFile = draftFile || undefined
+      const cwd = workdir?.ensure && exec?.agent ? await workdir.ensure(exec.agent) : ''
+      board.workspaceSave = saveWorkspaceDraft({ board, previous, dir, cwd, slug })
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err)
+      board.workspaceSave = { status: 'failed', reason }
+      if (previous?.workspaceBinding) board.workspaceBinding = previous.workspaceBinding
     }
-    await writeBoard(dir, board)
-    return draftFile
+    const save = board.workspaceSave
+    try {
+      await writeBoard(dir, board)
+    } catch (err) {
+      throw new Error((save.file ? '工作区已写入 ' + save.file : '工作区未写入') + '，会话板保存异常 ' + err.message)
+    }
+    const workspace = { status: save.status, rev: board.rev, internalSaved: true, workspaceSaved: !!save.file }
+    if (save.status === 'failed') {
+      await writeDigest(dir, digestText(board, boardPaths(dir), { previous }))
+      return { ...errorValue({ code: 'DRAFT_WORKSPACE',
+        message: '会话板已保存 rev ' + board.rev + '，工作区未同步。请先回读当前版本。' + save.reason }),
+        rev: board.rev, workspace }
+    }
+    return save.file ? { file: save.file, workspace: { ...workspace, sha256: save.digest } } : { workspace }
   }
 
   /**
@@ -1397,6 +1374,7 @@ export function apply(ctx, rawConfig) {
         open: { type: 'number' },
         mechs: { type: 'number' },
         digest: { type: 'string' },
+        workspace: { type: 'object' },
         files: { type: 'object' },
         file: { type: 'string' },
         error: { type: 'object' },
@@ -1661,7 +1639,8 @@ export function apply(ctx, rawConfig) {
         const hash = hashOf(png)
         board.pngHash = hash
 
-        await commitBoard(dir, board, exec, previous, target)
+        const saved = await commitBoard(dir, board, exec, previous, target)
+        if (saved.ok === false) return saved
         const pngPath = await writeRender(dir, board.rev, png)
         const { report, step } = computeStepAndReport(board, previous)
         // 摘要要把 `previous` 带进去：不变量检查要靠它回答
@@ -1705,7 +1684,7 @@ export function apply(ctx, rawConfig) {
         // 只在整个值里出现「有东西」的时候才放可选字段：undefined 不是 lossless JSON，
         // 会让工具调用被判成无效输出（图没变的那几次就踩过这个坑）。
         if (image) value.image = image
-        if (board.workspaceFile) value.file = board.workspaceFile
+        Object.assign(value, saved)
         // 调度摘要单独给一份结构化字段：模型不必去 digest 那一大段文字里捞。
         // 这是「谁决定下一步」的落点——由程序算，不由模型照阶段编号猜。
         if (step && step.ok) {
@@ -1946,6 +1925,7 @@ export function apply(ctx, rawConfig) {
           ok: { type: 'boolean' },
           board: { type: 'string' },
           rev: { type: 'number' },
+          workspace: { type: 'object' },
           file: { type: 'string' },
           text: { type: 'string' },
           error: { type: 'object' },
@@ -2051,7 +2031,8 @@ export function apply(ctx, rawConfig) {
           // `.draftboard` 停在了登记意图**之前**：draft_peek 里意图都在，
           // 文件里一条都没有，而文件的时间戳是新的、看着一切正常。
           // 详见 commitBoard 上面那段。
-          await commitBoard(dir, board, exec, previous, target)
+          const saved = await commitBoard(dir, board, exec, previous, target)
+          if (saved.ok === false) return saved
           const { report, step } = computeStepAndReport(board, previous)
           const digest = digestText(board, paths, { previous, report, step })
           await writeDigest(dir, digest)
@@ -2082,7 +2063,8 @@ export function apply(ctx, rawConfig) {
             // 把零件表再印一遍既没用又占上下文。调 draft_peek 才有图有全表。
             text: step ? nextStepText(step) : '阶段：定构型 · 已登记设计状态',
           }
-          if (board.workspaceFile) res.file = board.workspaceFile
+          Object.assign(res, saved)
+          if (saved.workspace.status === 'candidate') res.text += '\n原稿未动，另存候选 ' + saved.file
           return res
         })
       } catch (error) {
@@ -2225,7 +2207,8 @@ export function apply(ctx, rawConfig) {
             board.pngHash = previous.pngHash
             board.warnings = normalized.warnings
             const paths = await ensureDirs(dir)
-            await commitBoard(dir, board, exec, previous, target)
+            const saved = await commitBoard(dir, board, exec, previous, target)
+            if (saved.ok === false) return saved
             const { report, step } = computeStepAndReport(board, previous)
             const digest = digestText(board, paths, { previous, report, step })
             await writeDigest(dir, digest)
@@ -2244,6 +2227,7 @@ export function apply(ctx, rawConfig) {
             return {
               ok: true,
               rev: board.rev,
+              ...saved,
               order: merged.order,
               orders: merged.orders.map((item) => ({ id: item.id, status: item.status, parts: item.parts, baseRev: item.baseRev })),
               // 这一段是**给主代理转述给子代理**的：只含它需要的，不含整块板。
@@ -2308,7 +2292,8 @@ export function apply(ctx, rawConfig) {
           board.pngHash = previous.pngHash
           board.warnings = normalized.warnings
           const paths = await ensureDirs(dir)
-          await commitBoard(dir, board, exec, previous, target)
+          const saved = await commitBoard(dir, board, exec, previous, target)
+          if (saved.ok === false) return saved
           const digest = digestText(board, paths, { previous })
           await writeDigest(dir, digest)
           // 度量：交候选**没改几何**，但它是「等待」这个指标的结束点——
@@ -2325,6 +2310,7 @@ export function apply(ctx, rawConfig) {
           return {
             ok: true,
             rev: board.rev,
+            ...saved,
             order: { id: orderId, status: 'submitted', baseRev: proposed.candidate.baseRev },
             candidate: proposed.candidate,
             text: `候选已收（工单「${orderId}」，baseRev ${proposed.candidate.baseRev}）——**还没进总板**。\n`
@@ -2405,9 +2391,10 @@ export function apply(ctx, rawConfig) {
             board.pngHash = previous.pngHash
             board.warnings = normalized.warnings
             const paths = await ensureDirs(dir)
-            await commitBoard(dir, board, exec, previous, target)
+            const saved = await commitBoard(dir, board, exec, previous, target)
+            if (saved.ok === false) return saved
             await writeDigest(dir, digestText(board, paths, { previous }))
-            return { ok: true, rev: board.rev, order: { id: orderId, status: 'rejected' }, text: `工单「${orderId}」已拒收：${args.reject}` }
+            return { ok: true, ...saved, rev: board.rev, order: { id: orderId, status: 'rejected' }, text: `工单「${orderId}」已拒收：${args.reject}` }
           }
 
           if (!order.candidate) {
@@ -2456,7 +2443,8 @@ export function apply(ctx, rawConfig) {
           const paths = await ensureDirs(dir)
           // 交付文件由 commitBoard 一并写（以前这里自己抄了一遍写文件的代码，
           // 拆成两处之后必然有一处先漏——见 commitBoard 上面那段）。
-          await commitBoard(dir, board, exec, previous, target)
+          const saved = await commitBoard(dir, board, exec, previous, target)
+          if (saved.ok === false) return saved
           const pngPath = await writeRender(dir, board.rev, png)
           const { report, step } = computeStepAndReport(board, previous)
           const digest = digestText(board, paths, { previous, report, step })
@@ -2494,7 +2482,7 @@ export function apply(ctx, rawConfig) {
               + (step ? nextStepText(step) : ''),
             files: { json: paths.current, md: paths.digest, png: pngPath },
           }
-          if (board.workspaceFile) value.file = board.workspaceFile
+          Object.assign(value, saved)
           return value
         })
       } catch (error) {
@@ -2692,6 +2680,8 @@ export function apply(ctx, rawConfig) {
         properties: {
           ok: { type: 'boolean' },
           rev: { type: 'number' },
+          file: { type: 'string' },
+          workspace: { type: 'object' },
           committed: { type: 'boolean' },
           diff: { type: 'array' },
           violations: { type: 'array' },
@@ -2806,7 +2796,8 @@ export function apply(ctx, rawConfig) {
           }
 
           // 局部改也是改板：交付文件不跟着刷新，用户手里的文件和会话里就是两回事。
-          await commitBoard(dir, board, exec, previous)
+          const saved = await commitBoard(dir, board, exec, previous)
+          if (saved.ok === false) return saved
           const { report, step } = computeStepAndReport(board, previous)
           const digest = digestText(board, paths, { previous, report, step })
           await writeDigest(dir, digest)
@@ -2830,6 +2821,7 @@ export function apply(ctx, rawConfig) {
             ok: true,
             rev: board.rev,
             committed: true,
+            ...saved,
             diff,
             staleEvidence,
             text: [
@@ -2842,6 +2834,7 @@ export function apply(ctx, rawConfig) {
               .filter(Boolean)
               .join('\n'),
           }
+          if (saved.workspace.status === 'candidate') result.text += '\n原稿未动，另存候选 ' + saved.file
           if (image) result.image = image
           if (pngPath) result.files = { json: paths.current, md: paths.digest, png: pngPath }
           return result

@@ -23,18 +23,35 @@ export function hostnameOf(authority) {
 }
 
 /**
- * 第一道准入栅栏：优先询问 DSH 宿主的 `ctx.connection.requestRejection(req)`。
- * 返回状态码（如 401/403）表示拒绝，`undefined` 表示放行或旧宿主未提供该服务。
+ * 第一道准入栅栏：询问 DSH 宿主的连接准入。
+ *
+ * 0.2.2-rc.2 起 `Connection` 用 `admit(request)` 取代了 `requestRejection(request)`
+ * （见升级指南 `connection-page-peer`）：前者同步返回 `{ peer }` 或 `{ rejection: 401|403|503 }`，
+ * 并在凭据之前先做 Host / Origin 来源校验。这里两种宿主都兼容：
+ * 有 `admit` 就走 `admit`，只剩旧方法时才退回旧的 `requestRejection`。
+ * 返回状态码表示拒绝，`undefined` 表示放行或宿主未提供该服务。
  * @param {any} ctx
  * @param {import('node:http').IncomingMessage} request
  * @returns {number | undefined}
  */
 export function hostRejection(ctx, request) {
   const connection = ctx?.connection ?? ctx?.get?.('connection')
-  if (!connection || typeof connection.requestRejection !== 'function') return undefined
+  if (!connection) return undefined
   try {
-    const code = connection.requestRejection(request)
-    return typeof code === 'number' ? code : undefined
+    if (typeof connection.admit === 'function') {
+      const admission = connection.admit({
+        headers: request?.headers ?? {},
+        socket: request?.socket,
+        method: request?.method,
+        url: request?.url,
+      })
+      return typeof admission?.rejection === 'number' ? admission.rejection : undefined
+    }
+    if (typeof connection.requestRejection === 'function') {
+      const code = connection.requestRejection(request)
+      return typeof code === 'number' ? code : undefined
+    }
+    return undefined
   } catch {
     return 403
   }
