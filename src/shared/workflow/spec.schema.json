@@ -1,36 +1,58 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "Engineering Automation Spec",
+  "title": "Engineering Automation Spec (2.0.0)",
+  "description": "2.0.0 产物证据只记录 fileStamp(size/mtimeMs)、设计版本与实测读数；1.x 规格需按 README 的迁移步骤重新验收。",
   "type": "object",
   "required": ["schema", "project", "requirements", "assumptions", "decisions", "interfaces", "parts", "assemblies", "electrical", "history"],
   "definitions": {
-    "hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
-    "positive": { "type": "number", "exclusiveMinimum": 0 },
-    "verified": {
-      "if": { "required": ["status"], "properties": { "status": { "const": "verified" } } },
-      "then": {
-        "required": ["sha256", "verify"],
-        "properties": {
-          "sha256": { "$ref": "#/definitions/hash" },
-          "verify": {
-            "type": "object",
-            "required": ["artifactHash", "designRevision", "batchId", "capturedAt", "checkedAt", "reopened", "bodies", "bbox_mm", "volume_mm3", "interference_mm3"],
-            "properties": {
-              "artifactHash": { "$ref": "#/definitions/hash" },
-              "designRevision": { "$ref": "#/definitions/hash" },
-              "batchId": { "type": "string", "minLength": 1 },
-              "capturedAt": { "type": "string", "format": "date-time" },
-              "checkedAt": { "type": "string", "format": "date-time" },
-              "reopened": { "const": true },
-              "bodies": { "type": "integer", "minimum": 1 },
-              "bbox_mm": { "type": "array", "items": { "$ref": "#/definitions/positive" }, "minItems": 3, "maxItems": 3 },
-              "dims_mm": { "type": "array", "items": { "$ref": "#/definitions/positive" } },
-              "volume_mm3": { "$ref": "#/definitions/positive" },
-              "interference_mm3": { "const": 0 },
-              "interferenceAvailable": { "const": true }
-            }
+    "fileStamp": {
+      "type": "object",
+      "description": "产物文件存在性/非空字节数/修改时间戳（mtimeMs 取整），不是内容哈希。",
+      "required": ["size", "mtimeMs"],
+      "properties": {
+        "size": { "type": "integer", "minimum": 1 },
+        "mtimeMs": { "type": "number" }
+      }
+    },
+    "verifyCommon": {
+      "type": "object",
+      "required": ["fileStamp", "designRevision", "batchId", "capturedAt", "checkedAt", "reopened", "interference_mm3"],
+      "properties": {
+        "fileStamp": { "$ref": "#/definitions/fileStamp" },
+        "designRevision": { "type": "string", "minLength": 1 },
+        "batchId": { "type": "string", "minLength": 1 },
+        "capturedAt": { "type": "string", "format": "date-time" },
+        "checkedAt": { "type": "string", "format": "date-time" },
+        "reopened": { "const": true },
+        "interference_mm3": { "const": 0 },
+        "interferenceAvailable": { "const": true },
+        "available": { "const": true },
+        "interference": {
+          "type": "object",
+          "required": ["available", "count"],
+          "properties": {
+            "available": { "const": true },
+            "count": { "const": 0 },
+            "volumeMm3": { "const": 0 }
           }
-        }
+        },
+        "notes": { "type": "string" }
+      }
+    },
+    "verifyFields": {
+      "type": "object",
+      "properties": {
+        "fileStamp": { "oneOf": [{ "$ref": "#/definitions/fileStamp" }, { "type": "null" }] },
+        "designRevision": { "type": ["string", "null"] },
+        "batchId": { "type": "string" },
+        "capturedAt": { "type": "string" },
+        "checkedAt": { "type": ["string", "null"] },
+        "reopened": { "type": "boolean" },
+        "interference_mm3": { "type": ["number", "null"] },
+        "interferenceAvailable": { "type": "boolean" },
+        "available": { "type": "boolean" },
+        "interference": { "type": "object" },
+        "notes": { "type": "string" }
       }
     }
   },
@@ -46,8 +68,8 @@
         "updatedAt": { "type": "string" },
         "sourceBoard": { "type": ["string", "null"] },
         "sourceTitle": { "type": "string" },
-        "sourceRev": { "type": ["number", "string", "null"] },
-        "sourceHash": { "$ref": "#/definitions/hash" }
+        "sourceRev": { "type": ["number", "null"], "description": "新版同步恒为有限数字；缺失按 0 处理，字符串/NaN 会被 syncDraft 拒绝。" },
+        "sourceBytes": { "type": "integer", "minimum": 0 }
       }
     },
     "requirements": {
@@ -71,7 +93,18 @@
               "unit": { "type": ["string", "null"] },
               "tolerance": {},
               "mandatory": { "type": "boolean" }
-            }
+            },
+            "allOf": [{
+              "if": { "required": ["mandatory"], "properties": { "mandatory": { "const": true } } },
+              "then": {
+                "required": ["target", "unit"],
+                "properties": {
+                  "target": { "type": "number" },
+                  "unit": { "enum": ["mm", "deg", "°"] },
+                  "tolerance": { "type": ["number", "null"], "minimum": 0 }
+                }
+              }
+            }]
           }
         }
       }
@@ -100,7 +133,7 @@
         "properties": {
           "id": { "type": "string" },
           "label": { "type": "string" },
-          "rev": { "type": ["number", "string", "null"] },
+          "rev": { "type": ["number", "null"] },
           "locked": { "type": "boolean" },
           "invariants": { "type": "array", "items": { "type": "string" } }
         }
@@ -117,7 +150,14 @@
           "b": { "type": "string" },
           "kind": { "type": "string" },
           "notes": { "type": "string" },
-          "critical": { "type": "boolean" }
+          "critical": { "type": "boolean" },
+          "aPort": { "type": "string" },
+          "bPort": { "type": "string" },
+          "portA": { "type": "string" },
+          "portB": { "type": "string" },
+          "fromPort": { "type": "string" },
+          "toPort": { "type": "string" },
+          "crossed": { "type": "boolean" }
         }
       }
     },
@@ -155,33 +195,58 @@
             "type": "object",
             "properties": {
               "dims_tol_mm": { "type": ["number", "null"] },
+              "bbox_mm": { "type": ["array", "null"], "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+              "bodies": { "type": ["integer", "null"], "minimum": 1 },
               "volume_mm3": { "type": ["number", "null"] },
+              "volume_tol_mm3": { "type": ["number", "null"], "minimum": 0 },
               "notes": { "type": "string" }
             }
           },
           "cad": {
             "type": "object",
             "required": ["preset", "targetFile", "status"],
-            "allOf": [{ "$ref": "#/definitions/verified" }],
             "properties": {
               "preset": { "type": "string" },
               "targetFile": { "type": "string" },
               "status": { "enum": ["pending", "in_progress", "built", "verified", "stale", "blocked"] },
-              "sha256": { "type": ["string", "null"] },
-              "geomSig": { "type": ["string", "null"] },
+              "fileStamp": { "oneOf": [{ "$ref": "#/definitions/fileStamp" }, { "type": "null" }] },
+              "geomKey": { "type": ["string", "null"], "description": "2.0 几何签名（canonical JSON 字符串）。" },
+              "evidenceVersion": { "type": "integer", "minimum": 0 },
+              "strikes": { "type": "integer", "minimum": 0 },
+              "lastFailureKind": { "type": ["string", "null"], "enum": ["infra", "quality", null] },
               "verify": {
-                "type": "object",
+                "allOf": [{ "$ref": "#/definitions/verifyFields" }],
                 "properties": {
-                  "reopened": { "type": "boolean" },
                   "volume_mm3": { "type": ["number", "null"] },
                   "bbox_mm": { "type": ["array", "null"], "items": { "type": "number" } },
-                  "bodies": { "type": ["number", "null"] },
-                  "interference_mm3": { "type": ["number", "null"] },
-                  "checkedAt": { "type": ["string", "null"] },
-                  "notes": { "type": "string" }
+                  "dims_mm": { "type": ["array", "null"], "items": { "type": "number" } },
+                  "bodies": { "type": ["number", "null"] }
                 }
               }
-            }
+            },
+            "allOf": [{
+              "if": { "required": ["status"], "properties": { "status": { "const": "verified" } } },
+              "then": {
+                "required": ["fileStamp", "verify"],
+                "properties": {
+                  "fileStamp": { "$ref": "#/definitions/fileStamp" },
+                  "verify": {
+                    "allOf": [
+                      { "$ref": "#/definitions/verifyCommon" },
+                      {
+                        "required": ["bodies", "bbox_mm", "volume_mm3"],
+                        "properties": {
+                          "bodies": { "type": "integer", "minimum": 1 },
+                          "bbox_mm": { "type": "array", "items": { "type": "number", "exclusiveMinimum": 0 }, "minItems": 3, "maxItems": 3 },
+                          "volume_mm3": { "type": "number", "exclusiveMinimum": 0 },
+                          "dims_mm": { "type": "array", "items": { "type": "number", "exclusiveMinimum": 0 } }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }]
           }
         }
       }
@@ -191,31 +256,6 @@
       "items": {
         "type": "object",
         "required": ["id", "label", "preset", "parts", "targetFile", "status"],
-        "allOf": [{ "$ref": "#/definitions/verified" }],
-        "if": { "properties": { "status": { "const": "verified" } } },
-        "then": {
-          "properties": {
-            "verify": {
-              "required": ["components", "dof", "motionChecked", "travel"],
-              "properties": {
-                "components": { "type": "integer", "minimum": 1 },
-                "dof": { "type": "integer", "minimum": 0 },
-                "motionChecked": { "const": true },
-                "travel": {
-                  "type": "array", "minItems": 1,
-                  "items": {
-                    "type": "object", "required": ["id", "actual", "unit"],
-                    "properties": {
-                      "id": { "type": "string", "minLength": 1 },
-                      "actual": { "type": "number" },
-                      "unit": { "type": "string", "minLength": 1 }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        },
         "properties": {
           "id": { "type": "string" },
           "label": { "type": "string" },
@@ -224,19 +264,66 @@
           "mates": { "type": "array" },
           "targetFile": { "type": "string" },
           "status": { "enum": ["pending", "in_progress", "built", "verified", "stale", "blocked"] },
-          "sha256": { "type": ["string", "null"] },
+          "fileStamp": { "oneOf": [{ "$ref": "#/definitions/fileStamp" }, { "type": "null" }] },
+          "evidenceVersion": { "type": "integer", "minimum": 0 },
+          "strikes": { "type": "integer", "minimum": 0 },
+          "lastFailureKind": { "type": ["string", "null"], "enum": ["infra", "quality", null] },
           "verify": {
-            "type": "object",
+            "allOf": [{ "$ref": "#/definitions/verifyFields" }],
             "properties": {
-              "reopened": { "type": "boolean" },
               "components": { "type": ["number", "null"] },
-              "interference_mm3": { "type": ["number", "null"] },
+              "dof": { "type": ["number", "null"] },
               "motionChecked": { "type": "boolean" },
-              "checkedAt": { "type": ["string", "null"] },
-              "notes": { "type": "string" }
+              "travel": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["id", "actual", "unit"],
+                  "properties": {
+                    "id": { "type": "string", "minLength": 1 },
+                    "actual": { "type": "number" },
+                    "unit": { "type": "string", "minLength": 1 }
+                  }
+                }
+              }
             }
           }
-        }
+        },
+        "allOf": [{
+          "if": { "required": ["status"], "properties": { "status": { "const": "verified" } } },
+          "then": {
+            "required": ["fileStamp", "verify"],
+            "properties": {
+              "fileStamp": { "$ref": "#/definitions/fileStamp" },
+              "verify": {
+                "allOf": [
+                  { "$ref": "#/definitions/verifyCommon" },
+                  {
+                    "required": ["components", "dof", "motionChecked", "travel"],
+                    "properties": {
+                      "components": { "type": "integer", "minimum": 1 },
+                      "dof": { "type": "integer", "minimum": 0 },
+                      "motionChecked": { "const": true },
+                      "travel": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                          "type": "object",
+                          "required": ["id", "actual", "unit"],
+                          "properties": {
+                            "id": { "type": "string", "minLength": 1 },
+                            "actual": { "type": "number" },
+                            "unit": { "type": "string", "minLength": 1 }
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }]
       }
     },
     "electrical": {
@@ -265,7 +352,9 @@
           "at": { "type": "string" },
           "action": { "type": "string" },
           "target": { "type": "string" },
-          "detail": { "type": "string" }
+          "detail": { "type": "string" },
+          "batchId": { "type": "string" },
+          "designRevision": { "type": "string" }
         }
       }
     }

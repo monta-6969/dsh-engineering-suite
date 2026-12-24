@@ -23,6 +23,8 @@ namespace EplanMcpHost
             int variantNr = args["variant"].AsInt(0);
 
             Page page = Context.FindPage(pageName, args["project"].AsString(null));
+            // tagloc 会真的插符号/画属性文字，属写路径：只读项目拒绝。
+            Context.RequireWritable(page.Project);
             PointD at = Context.Point(args["at"], "at");
             PointD tagAt = Context.Point(args["tagAt"], "tagAt");
 

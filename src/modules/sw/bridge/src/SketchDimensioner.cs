@@ -121,6 +121,7 @@ namespace SwMcp
 
             List<ISketchSegment> arcs = new List<ISketchSegment>();
             List<double[]> arcCentres = new List<double[]>();
+            List<double> arcRadii = new List<double>();
             foreach (object o in segments)
             {
                 ISketchSegment seg = o as ISketchSegment;
@@ -128,6 +129,7 @@ namespace SwMcp
                 if (seg.GetType() != (int)swSketchSegments_e.swSketchARC) continue;
                 arcs.Add(seg);
                 arcCentres.Add(CentreOf(seg));
+                arcRadii.Add(RadiusOf(seg));
             }
 
             if (diagnostics != null)
@@ -135,10 +137,11 @@ namespace SwMcp
                     + centresMm.Count + " known centres");
 
             double offset = diameterMm / 1000.0;
+            double wantedRadiusMm = diameterMm / 2.0;
             bool[] taken = new bool[arcs.Count];
             for (int k = 0; k < centresMm.Count; k++)
             {
-                int index = NearestFreeArc(arcCentres, taken, centresMm[k]);
+                int index = NearestFreeArc(arcCentres, arcRadii, taken, centresMm[k], wantedRadiusMm);
                 if (index < 0)
                 {
                     if (diagnostics != null)
@@ -176,6 +179,51 @@ namespace SwMcp
             return result;
         }
 
+        /// <summary>Dimensions a specific circle segment created by Profiles. Selecting
+        /// the exact ISketchSegment first avoids colliding concentric circles (same centre,
+        /// different diameters); falls back to centre+radius matching if selection fails.</summary>
+        public static IDisplayDimension DimensionCircleSegment(IModelDoc2 doc, ISketch sketch,
+            ISketchSegment segment, double diameterMm, double[] centreMm, List<string> diagnostics)
+        {
+            if (segment != null && centreMm != null && centreMm.Length >= 2)
+            {
+                double cx = centreMm[0] / 1000.0;
+                double cy = centreMm[1] / 1000.0;
+                double offset = diameterMm / 1000.0;
+                doc.ClearSelection2(true);
+                if (SelectSegment(segment, false))
+                {
+                    try
+                    {
+                        IDisplayDimension display = doc.AddDiameterDimension2(
+                            cx + offset, cy + offset, 0) as IDisplayDimension;
+                        if (display != null)
+                        {
+                            if (diagnostics != null)
+                                diagnostics.Add("DimensionCircleSegment: direct d=" + Json.Num(diameterMm));
+                            return display;
+                        }
+                        if (diagnostics != null)
+                            diagnostics.Add("DimensionCircleSegment: AddDiameterDimension2 returned null; falling back");
+                    }
+                    catch (COMException ex)
+                    {
+                        if (diagnostics != null)
+                            diagnostics.Add("DimensionCircleSegment: AddDiameterDimension2 threw 0x"
+                                + ex.HResult.ToString("X8") + "; falling back");
+                    }
+                }
+                else if (diagnostics != null)
+                {
+                    diagnostics.Add("DimensionCircleSegment: direct segment select failed; falling back");
+                }
+            }
+            if (sketch == null) return null;
+            List<IDisplayDimension> dims = DimensionCircles(doc, sketch, diameterMm,
+                new List<double[]> { centreMm }, diagnostics);
+            return (dims != null && dims.Count > 0) ? dims[0] : null;
+        }
+
         /// <summary>Centre of an arc in mm, or null when this build refuses to hand it
         /// over as a sketch point (it does that for some arc types).</summary>
         static double[] CentreOf(ISketchSegment seg)
@@ -191,16 +239,25 @@ namespace SwMcp
             catch (COMException) { return null; }
         }
 
-        /// <summary>Index of the untaken arc nearest the wanted centre, or -1.
-        ///
-        /// The tolerance is generous on purpose: this is matching our own request to
-        /// the geometry we just drew, not measuring. Two circles closer together than
-        /// this would be ambiguous anyway, and picking the wrong one would put the
-        /// diameter on the wrong hole.</summary>
-        static int NearestFreeArc(List<double[]> arcCentres, bool[] taken, double[] wantedMm)
+        static double RadiusOf(ISketchSegment seg)
+        {
+            try
+            {
+                ISketchArc arc = seg as ISketchArc;
+                if (arc == null) return double.NaN;
+                double r = arc.GetRadius() * 1000.0;
+                return double.IsNaN(r) || double.IsInfinity(r) || r <= 0 ? double.NaN : r;
+            }
+            catch (COMException) { return double.NaN; }
+        }
+
+        /// <summary>Index of the untaken arc nearest the wanted centre (and radius when
+        /// circles are concentric), or -1.</summary>
+        static int NearestFreeArc(List<double[]> arcCentres, List<double> arcRadii,
+            bool[] taken, double[] wantedMm, double wantedRadiusMm)
         {
             int best = -1;
-            double bestDistance = 1.0;   // mm
+            double bestScore = double.MaxValue;
             for (int i = 0; i < arcCentres.Count; i++)
             {
                 if (taken[i]) continue;
@@ -209,9 +266,14 @@ namespace SwMcp
                 double d = Math.Sqrt(
                     (c[0] - wantedMm[0]) * (c[0] - wantedMm[0])
                     + (c[1] - wantedMm[1]) * (c[1] - wantedMm[1]));
-                if (d < bestDistance)
+                if (d >= 1.0) continue;
+                double rDelta = 0.0;
+                if (wantedRadiusMm > 0 && i < arcRadii.Count && !double.IsNaN(arcRadii[i]))
+                    rDelta = Math.Abs(arcRadii[i] - wantedRadiusMm);
+                double score = d + rDelta;
+                if (score < bestScore)
                 {
-                    bestDistance = d;
+                    bestScore = score;
                     best = i;
                 }
             }

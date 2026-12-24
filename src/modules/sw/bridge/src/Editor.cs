@@ -47,6 +47,23 @@ namespace SwMcp
             {
                 double valueMm = Convert.ToDouble(kv.Value,
                     System.Globalization.CultureInfo.InvariantCulture);
+                string global = Compiler.GlobalName(kv.Key)
+                    ?? kv.Key.Replace('.', '_').Replace('-', '_').Replace(' ', '_');
+                string value = Convert.ToString(kv.Value,
+                    System.Globalization.CultureInfo.InvariantCulture);
+                // When this document already has a live global variable for the parameter,
+                // rewrite the equation first — writing SystemValue on an equation-driven
+                // dimension is overwritten on rebuild and forces an unnecessary full rebuild.
+                int index = FindEquation(eq, global);
+                if (index >= 0)
+                {
+                    string before = eq.get_Equation(index);
+                    eq.set_Equation(index, "\"" + global + "\" = " + value);
+                    applied.Add(Json.Dict("param", kv.Key, "global", global, "value", value,
+                        "mode", "set", "before", before));
+                    continue;
+                }
+
                 object rawName = null;
                 if (dimensions != null && dimensions.ContainsKey(kv.Key))
                     rawName = dimensions[kv.Key];
@@ -94,22 +111,10 @@ namespace SwMcp
                     }
                 }
 
-                string global = kv.Key.Replace('.', '_').Replace('-', '_');
-                string value = Convert.ToString(kv.Value,
-                    System.Globalization.CultureInfo.InvariantCulture);
-                int index = FindEquation(eq, global);
-                if (index < 0)
-                {
-                    int rc = eq.Add2(-1, "\"" + global + "\" = " + value, true);
-                    applied.Add(Json.Dict("param", kv.Key, "global", global, "value", value,
-                        "mode", rc >= 0 ? "added" : "add-failed", "rc", rc));
-                    if (rc < 0) missing.Add(Json.Dict("param", kv.Key, "reason", "Add2 returned " + rc));
-                    continue;
-                }
-                string before = eq.get_Equation(index);
-                eq.set_Equation(index, "\"" + global + "\" = " + value);
+                int rc = eq.Add2(-1, "\"" + global + "\" = " + value, true);
                 applied.Add(Json.Dict("param", kv.Key, "global", global, "value", value,
-                    "mode", "set", "before", before));
+                    "mode", rc >= 0 ? "added" : "add-failed", "rc", rc));
+                if (rc < 0) missing.Add(Json.Dict("param", kv.Key, "reason", "Add2 returned " + rc));
             }
 
             int evalRc = eq.EvaluateAll();

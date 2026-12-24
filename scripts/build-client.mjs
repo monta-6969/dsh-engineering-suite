@@ -5,6 +5,7 @@
  * 合并保留的浏览器半边：
  *   1. modules/freecad/client.js     右栏草稿板预览（源码保留，按配置启用）
  *   2. modules/sw/preview/client.js  右栏 3D 成果预览（STEP/SLDPRT/SLDASM/STL/OBJ）
+ *   3. modules/dispatch/client.js    子代理对话中的实际能力标签
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -17,6 +18,7 @@ const OUT_FILE = path.join(ROOT, 'src', 'client.js')
 const SOURCES = [
   { key: 'freecad', rel: 'src/modules/freecad/client.js' },
   { key: 'sw3d', rel: 'src/modules/sw/preview/client.js' },
+  { key: 'dispatch', rel: 'src/modules/dispatch/client.js' },
 ]
 
 export function assembleClientBundle(rootDir = ROOT) {
@@ -34,7 +36,7 @@ export function assembleClientBundle(rootDir = ROOT) {
   return [
     '/*!',
     ' * dsh-engineering-suite —— 统一浏览器客户端包（由 scripts/build-client.mjs 自动生成，勿手改）。',
-    ' * 合并：FreeCAD 实时草稿板（按需启用） + SOLIDWORKS 3D 成果预览。',
+    ' * FreeCAD 实时草稿板、SOLIDWORKS 3D 预览和工程子代理能力标签。',
     ' */',
     'window.__ModuleLoader__.load({',
     "  id: 'dsh-engineering-suite',",
@@ -65,6 +67,7 @@ export function assembleClientBundle(rootDir = ROOT) {
     '    const materialized = [',
     "      ['freecad', freecadEntry],",
     "      ['sw3d', sw3dEntry],",
+    "      ['dispatch', dispatchEntry],",
     '    ]',
     '      .map(([label, entry]) => {',
     "        if (!entry || typeof entry.factory !== 'function') return null",

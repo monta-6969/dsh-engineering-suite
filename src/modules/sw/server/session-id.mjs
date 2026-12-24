@@ -1,7 +1,8 @@
 // 每个 MCP 服务进程就是一个会话边界：DSH 为每个会话起一个 server.mjs。
 // 同一进程里所有入口（callBridge / job 工具 / broker client）必须用同一个 clientId，
 // 否则 broker 会把同一个会话的作业分到两个 SOLIDWORKS 实例上。
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { acquireLiveLock } from './review-live.mjs'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -22,7 +23,16 @@ function stableClientId() {
     } catch { /* 首次运行：下面写一个 */ }
     const id = `mcp:${randomUUID()}`
     mkdirSync(dir, { recursive: true })
-    writeFileSync(file, id, 'utf8')
+    try { writeFileSync(file, id, { encoding:'utf8', flag:'wx' }) }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error
+      for (let n = 0; n < 30; n++) {
+        const raw = readFileSync(file, 'utf8').trim()
+        if (raw) return raw
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)
+      }
+      throw new Error('SW MCP client-id.cfg 为空')
+    }
     return id
   } catch {
     return `mcp:${process.pid}`
@@ -66,8 +76,30 @@ function loadLanes() {
   try { const parsed = JSON.parse(readFileSync(LANE_FILE, 'utf8')); return parsed && typeof parsed === 'object' ? parsed : {} } catch { return {} }
 }
 let laneMap = SW_LANES > 1 ? loadLanes() : {}
-function saveLanes() {
-  try { mkdirSync(dirname(LANE_FILE), { recursive: true }); writeFileSync(LANE_FILE, JSON.stringify(laneMap, null, 2), 'utf8') } catch { /* 落盘失败不影响本次分配 */ }
+// Separate MCP processes can allocate their first part at the same time.
+// Only lock while assigning a new design. All CAD calls stay parallel.
+function allocateLane(key) {
+  mkdirSync(dirname(LANE_FILE), {recursive:true})
+  const lock = acquireLiveLock(dirname(LANE_FILE), { file:LANE_FILE + '.lock', staleMs:5000 })
+  try {
+    laneMap = Object.assign(Object.create(null), loadLanes())
+    const found = Number(laneMap[key])
+    if (Number.isInteger(found) && found >= 0 && found < SW_LANES) return found
+    const counts = new Array(SW_LANES).fill(0)
+    for (const value of Object.values(laneMap)) {
+      const index = Number(value)
+      if (Number.isInteger(index) && index >= 0 && index < SW_LANES) counts[index] += 1
+    }
+    const best = counts.indexOf(Math.min(...counts))
+    const next = { ...laneMap, [key]:best }
+    const temp = LANE_FILE + '.' + process.pid + '.tmp'
+    writeFileSync(temp, JSON.stringify(next, null, 2), 'utf8')
+    renameSync(temp, LANE_FILE)
+    laneMap = next
+    return best
+  } finally {
+    lock.release()
+  }
 }
 
 /** 这条 design 走哪条通道。首次见到时选当前最空的一条并记下来。 */
@@ -76,16 +108,7 @@ export function laneIndexFor(seed) {
   const key = typeof seed === 'string' && seed.trim() ? seed.trim() : '__default__'
   const known = Number(laneMap[key])
   if (Number.isInteger(known) && known >= 0 && known < SW_LANES) return known
-  const counts = new Array(SW_LANES).fill(0)
-  for (const value of Object.values(laneMap)) {
-    const index = Number(value)
-    if (Number.isInteger(index) && index >= 0 && index < SW_LANES) counts[index] += 1
-  }
-  let best = 0
-  for (let i = 1; i < SW_LANES; i += 1) if (counts[i] < counts[best]) best = i
-  laneMap[key] = best
-  saveLanes()
-  return best
+  return allocateLane(key)
 }
 
 /** 某个 design 对应的 broker clientId。SW_LANES=1 时与旧行为逐字相同。 */

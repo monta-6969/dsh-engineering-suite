@@ -6,31 +6,38 @@ import { readFileSync, existsSync } from 'node:fs'
 import { compactInspect, geometryProblems, digest, RepeatMemo } from '../server/compact.mjs'
 
 const snapshot = process.argv[2]
+// 夹具必须用**宿主 InspectTool 的真实形状**：location / pins[].location /
+// propertyPlacements[].at 全是页面绝对坐标（见 native/host/src/InspectTool.cs）。
+// 2026 审计 C-3 的根因就是这里的 pins 写成了相对坐标，把 compact.mjs 的错误语义
+// 一起「测绿」了；改绝对坐标后，坐标语义被这一个夹具钉住。
 const sample = {
   page: '=MI/13',
   pageType: 'Schematic',
-  placementTotal: 6,
+  placementTotal: 7,
   functionTotal: 2,
   placements: [
     { type: 'Function', objectId: '1', location: [100, 200], symbolName: 'FA3', variant: 0, pins: [
-      { location: [0, 4], direction: 'Up', index: 0 },
-      { location: [0, -4], direction: 'Down', index: 1 },
-      { location: [8, 4], direction: 'Up', index: 2 },
-      { location: [8, -4], direction: 'Down', index: 3 },
+      { location: [100, 204], direction: 'Up', index: 0 },
+      { location: [100, 196], direction: 'Down', index: 1 },
+      { location: [108, 204], direction: 'Up', index: 2 },
+      { location: [108, 196], direction: 'Down', index: 3 },
+    ], propertyPlacements: [
+      { at: [112, 204], text: '-F11' },
+      { at: [112, 196], text: 'FA3' },
     ] },
     // 与上一个同坐标同变体 → duplicate_symbol
     { type: 'Function', objectId: '2', location: [100, 200], symbolName: 'FA3', variant: 0, pins: [
-      { location: [0, 4], direction: 'Up', index: 0 },
+      { location: [100, 204], direction: 'Up', index: 0 },
     ] },
-    // 本体与第一个重叠 → symbol_overlap
+    // 本体与第一个重叠 → symbol_overlap（绝对引脚 (104,204)/(108,196)）
     { type: 'Function', objectId: '7', location: [104, 200], symbolName: 'BOSW', variant: 0, pins: [
-      { location: [0, 4], direction: 'Up', index: 0 },
-      { location: [4, -4], direction: 'Down', index: 1 },
+      { location: [104, 204], direction: 'Up', index: 0 },
+      { location: [108, 196], direction: 'Down', index: 1 },
     ] },
     // 落在第一个元件本体内部 → text_on_symbol
     { type: 'Text', objectId: '3', location: [104, 200] },
     { type: 'InterruptionPoint', objectId: '4', location: [100, 208], symbolName: 'BP', variant: 1, pins: [
-      { location: [0, -1], direction: 'Up', index: 0 },
+      { location: [100, 207], direction: 'Up', index: 0 },
     ] },
     { type: 'Rectangle', objectId: '5', location: [96, 156] },
     { type: 'Text', objectId: '6', location: [103, 190] },
@@ -59,6 +66,17 @@ if (hasSnapshot) {
 }
 expect('full 比原文缩进版小', size(full) < pretty, `full=${size(full)} pretty=${pretty}`)
 expect('summary 带 problems', Array.isArray(summary.problems), `problems=${summary.problems.length}`)
+// 2026 审计 C-3：宿主给的是绝对坐标。夹具按宿主形状写之后，包围盒必须就是
+// 页面上真实的范围 (96,156)-(112,208)；若 compact 再把 location 当原点加一遍，
+// 这里会变成 (200,400) 量级的荒谬数字。
+{
+  const b = summary.bounds
+  expect(
+    '宿主绝对坐标夹具：bounds=(96,156)-(112,208) 且 16×52 mm',
+    Boolean(b) && b.min[0] === 96 && b.min[1] === 156 && b.max[0] === 112 && b.max[1] === 208 && b.width === 16 && b.height === 52,
+    JSON.stringify(b),
+  )
+}
 expect('list 一行一对象', list.rows.length === raw.placements.length, `rows=${list.rows.length}`)
 expect('list 比 full 小', size(list) < size(full), `list=${size(list)}`)
 
@@ -96,6 +114,11 @@ const sampleKinds = new Set(geometryProblems(sample, { grid: 4, pageSize: [420, 
 expect('识别重复符号', sampleKinds.has('duplicate_symbol'), [...sampleKinds].join(','))
 expect('识别符号重叠', sampleKinds.has('symbol_overlap'), [...sampleKinds].join(','))
 expect('识别文字压符号', sampleKinds.has('text_on_symbol'), [...sampleKinds].join(','))
+{
+  // FA3 的 (108,196) 与 BOSW 的 (108,196) 是真实共点 —— 绝对坐标下必须报出来。
+  const shared = problems.filter((p) => p.kind === 'shared_pin_point').map((p) => p.where)
+  expect('识别共用引脚（绝对坐标共点）', shared.includes('(108, 196)'), JSON.stringify(shared))
+}
 if (hasSnapshot) expect('真实页面不误报重复符号', !kinds.has('duplicate_symbol'), [...kinds].join(','))
 
 const memo = new RepeatMemo()

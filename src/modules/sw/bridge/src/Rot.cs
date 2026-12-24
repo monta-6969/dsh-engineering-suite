@@ -52,6 +52,7 @@ namespace SwMcp
                 if (!trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
                 int pid;
                 if (!int.TryParse(trimmed.Substring(prefix.Length), out pid)) continue;
+                if (!BackgroundDesktop.Owns(pid)) continue;
                 Entry entry = new Entry();
                 entry.Pid = pid;
                 entry.Moniker = name;
@@ -118,6 +119,12 @@ namespace SwMcp
         public static Lookup LookupByPid(int pid)
         {
             Lookup result = new Lookup();
+            if (!BackgroundDesktop.Owns(pid))
+            {
+                result.Code = "INSTANCE_NOT_BOUND";
+                result.Message = "该进程属于其他桌面，请使用 SW MCP 分配的后台实例。";
+                return result;
+            }
             List<Entry> entries = Enumerate();
             foreach (Entry entry in entries) result.Pids.Add(entry.Pid);
             if (pid <= 0)

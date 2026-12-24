@@ -37,8 +37,7 @@ namespace SwMcp
                 if (!string.IsNullOrEmpty(path))
                 {
                     path = Path.GetFullPath(path);
-                    string dir0 = Path.GetDirectoryName(path);
-                    if (!string.IsNullOrEmpty(dir0) && !Directory.Exists(dir0)) Directory.CreateDirectory(dir0);
+                    OutputFiles.EnsureParent(path);
 
                     foreach (IModelDoc2 open in Documents.OpenDocuments(h.App))
                     {
@@ -97,8 +96,7 @@ namespace SwMcp
                 int errors = 0, warnings = 0;
                 if (!string.IsNullOrEmpty(path))
                 {
-                    string dir = Path.GetDirectoryName(path);
-                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                    OutputFiles.EnsureParent(path);
                     // Same options the part saver uses. Reporting errors/warnings
                     // matters here: a false return with no detail is unactionable.
                     saved = doc.Extension.SaveAs3(path,
@@ -406,8 +404,7 @@ namespace SwMcp
                 if (!string.IsNullOrEmpty(outPath))
                 {
                     outPath = Path.GetFullPath(outPath);
-                    string outDir = Path.GetDirectoryName(outPath);
-                    if (!string.IsNullOrEmpty(outDir) && !Directory.Exists(outDir)) Directory.CreateDirectory(outDir);
+                    OutputFiles.EnsureParent(outPath);
                     saved = doc.Extension.SaveAs3(outPath,
                         (int)swSaveAsVersion_e.swSaveAsCurrentVersion,
                         (int)swSaveAsOptions_e.swSaveAsOptions_Silent,
@@ -1058,9 +1055,8 @@ namespace SwMcp
                 doc.ClearSelection2(true);
 
                 int saveErrors = 0, saveWarnings = 0;
-                bool saved = false;
-                try { saved = doc.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref saveErrors, ref saveWarnings); }
-                catch (COMException) { }
+                object saveFailure;
+                bool saved = SaveExisting(doc, ref saveErrors, ref saveWarnings, out saveFailure);
 
                 int after = CountMates(doc);
                 return Json.Dict(
@@ -1069,8 +1065,31 @@ namespace SwMcp
                     "matesBefore", before,
                     "matesAfter", after,
                     "saved", saved,
+                    "saveErrors", saveErrors, "saveWarnings", saveWarnings, "saveFailure", saveFailure,
                     "assembly", Json.Dict("title", doc.GetTitle(), "path", doc.GetPathName()));
             }
+        }
+
+        // A mate/rename can succeed in memory while Save3 fails. Keep the
+        // mutation receipt and report the save failure separately.
+        static bool SaveExisting(IModelDoc2 doc, ref int errors, ref int warnings, out object failure)
+        {
+            failure = null;
+            try
+            {
+                OutputFiles.EnsureParent(doc.GetPathName());
+                return doc.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref errors, ref warnings);
+            }
+            catch (BridgeError ex)
+            {
+                failure = Json.Dict("code", ex.Code, "message", ex.Message, "detail", ex.Detail);
+            }
+            catch (COMException ex)
+            {
+                failure = Json.Dict("code", "SW_COM_ERROR", "message", ex.Message,
+                    "hresult", "0x" + ex.HResult.ToString("X8"));
+            }
+            return false;
         }
 
         /// <summary>Sets LockRotation on an existing concentric mate and reads it back.
@@ -1116,9 +1135,8 @@ namespace SwMcp
                     throw new BridgeError("MATE_LOCK_FAILED", ex.Message);
                 }
                 int saveErrors = 0, saveWarnings = 0;
-                bool saved = false;
-                try { saved = doc.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref saveErrors, ref saveWarnings); }
-                catch (COMException) { }
+                object saveFailure;
+                bool saved = SaveExisting(doc, ref saveErrors, ref saveWarnings, out saveFailure);
                 return Json.Dict(
                     "name", name,
                     "lockRotationBefore", before,
@@ -1126,6 +1144,7 @@ namespace SwMcp
                     "modified", modified,
                     "rebuild", rebuilt,
                     "saved", saved,
+                    "saveErrors", saveErrors, "saveWarnings", saveWarnings, "saveFailure", saveFailure,
                     "assembly", Json.Dict("title", doc.GetTitle(), "path", doc.GetPathName()));
             }
         }
@@ -1174,9 +1193,8 @@ namespace SwMcp
                 }
                 doc.ClearSelection2(true);
                 int saveErrors = 0, saveWarnings = 0;
-                bool saved = false;
-                try { saved = doc.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref saveErrors, ref saveWarnings); }
-                catch (COMException) { }
+                object saveFailure;
+                bool saved = SaveExisting(doc, ref saveErrors, ref saveWarnings, out saveFailure);
                 int matesAfter = CountMates(doc);
                 return Json.Dict(
                     "first", first,
@@ -1186,6 +1204,7 @@ namespace SwMcp
                     "matesBefore", matesBefore,
                     "matesAfter", matesAfter,
                     "saved", saved,
+                    "saveErrors", saveErrors, "saveWarnings", saveWarnings, "saveFailure", saveFailure,
                     "assembly", Json.Dict("title", doc.GetTitle(), "path", doc.GetPathName()));
             }
         }
@@ -1583,13 +1602,8 @@ namespace SwMcp
                 try { rebuilt = doc.EditRebuild3(); } catch (COMException) { }
                 doc.ClearSelection2(true);
                 int saveErrors = 0, saveWarnings = 0;
-                bool saved = false;
-                try
-                {
-                    // 建 → 改锁转 → 回读 → 存盘：先存再改，改的结果重开就丢。
-                    saved = doc.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref saveErrors, ref saveWarnings);
-                }
-                catch (COMException) { }
+                object saveFailure;
+                bool saved = SaveExisting(doc, ref saveErrors, ref saveWarnings, out saveFailure);
                 bool added = mateObj != null;
                 return Json.Dict(
                     "kind", kind,
@@ -1600,6 +1614,7 @@ namespace SwMcp
                     "saved", saved,
                     "saveErrors", saveErrors,
                     "saveWarnings", saveWarnings,
+                    "saveFailure", saveFailure,
                     "mate", newMateName ?? mateName,
                     "returned", mate == null ? null : mate.GetType().Name,
                     "errorStatus", errorStatus,
@@ -1763,9 +1778,8 @@ namespace SwMcp
                 string applied = Rename(doc, component, wanted, out via, out error);
                 bool renamed = string.Equals(applied, wanted, StringComparison.Ordinal);
                 int saveErrors = 0, saveWarnings = 0;
-                bool saved = false;
-                try { saved = doc.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref saveErrors, ref saveWarnings); }
-                catch (COMException) { }
+                object saveFailure;
+                bool saved = SaveExisting(doc, ref saveErrors, ref saveWarnings, out saveFailure);
                 return Json.Dict(
                     "requested", wanted,
                     "previous", current,
@@ -1774,6 +1788,7 @@ namespace SwMcp
                     "via", via,
                     "error", error,
                     "saved", saved,
+                    "saveErrors", saveErrors, "saveWarnings", saveWarnings, "saveFailure", saveFailure,
                     "assembly", Json.Dict(
                         "title", SafeStr(delegate { return doc.GetTitle(); }),
                         "path", SafeStr(delegate { return doc.GetPathName(); })));
@@ -2162,8 +2177,8 @@ namespace SwMcp
                 bool rebuilt = false;
                 try { rebuilt = doc.EditRebuild3(); } catch (COMException) { }
                 int saveErrors = 0, saveWarnings = 0;
-                bool saved = false;
-                try { saved = doc.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref saveErrors, ref saveWarnings); } catch (COMException) { }
+                object saveFailure;
+                bool saved = SaveExisting(doc, ref saveErrors, ref saveWarnings, out saveFailure);
 
                 double[] boxAfter = null;
                 try { boxAfter = comp.GetBox(false, false) as double[]; } catch (COMException) { }
@@ -2190,6 +2205,7 @@ namespace SwMcp
                     "saved", saved,
                     "saveErrors", saveErrors,
                     "saveWarnings", saveWarnings,
+                    "saveFailure", saveFailure,
                     "assembly", Json.Dict(
                         "title", SafeStr(delegate { return doc.GetTitle(); }),
                         "path", SafeStr(delegate { return doc.GetPathName(); })));

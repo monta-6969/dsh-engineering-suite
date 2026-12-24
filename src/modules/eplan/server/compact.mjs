@@ -73,6 +73,11 @@ const pointOf = (value) =>
 /**
  * 一个对象的世界坐标点。
  *
+ * 坐标语义（以宿主 InspectTool 为准）：`location`、`pins[].location`、
+ * `propertyPlacements[].at` 全是**页面绝对坐标**，不能再拿 location 当原点加一遍。
+ * （2026 审计 C-3：以前把引脚/属性当相对坐标再加 origin，真实页面的包围盒会被放大数倍，
+ *  共点漏报、重叠误报。离线固件当时也写成了相对坐标，所以单测发现不了。）
+ *
  * 分两种包络，因为它们的含义完全相反：
  *   - 「引脚包络」= 元件本体，重叠一定是错的；
  *   - 「完整包络」还含属性放置点（设备标识那片文字），相邻元件之间重叠是常态，
@@ -84,13 +89,13 @@ function pointsOf(item, options = {}) {
   if (!origin) return []
   const points = [origin]
   for (const pin of item.pins ?? []) {
-    const offset = pointOf(pin?.location)
-    if (offset) points.push([origin[0] + offset[0], origin[1] + offset[1]])
+    const absolute = pointOf(pin?.location)
+    if (absolute) points.push(absolute)
   }
   if (withProps) {
     for (const prop of item.propertyPlacements ?? []) {
-      const offset = pointOf(prop?.at)
-      if (offset) points.push([origin[0] + offset[0], origin[1] + offset[1]])
+      const absolute = pointOf(prop?.at)
+      if (absolute) points.push(absolute)
     }
   }
   return points
@@ -133,15 +138,15 @@ function censusOf(raw) {
       const symbol = item.symbolName ?? '(匿名)'
       bySymbol[symbol] = (bySymbol[symbol] ?? 0) + 1
 
-      const origin = pointOf(item.location)
       const itemPins = Array.isArray(item.pins) ? item.pins : []
       pinTotal += itemPins.length
       for (const pin of itemPins) {
-        const offset = pointOf(pin?.location)
-        if (!origin || !offset) continue
+        // 宿主 InspectTool.DescribePins 直接写 pin.Location（绝对页面坐标）。
+        const absolute = pointOf(pin?.location)
+        if (!absolute) continue
         pins.push({
-          x: round(origin[0] + offset[0]),
-          y: round(origin[1] + offset[1]),
+          x: round(absolute[0]),
+          y: round(absolute[1]),
           direction: pin?.direction ?? '?',
           index: pin?.index ?? -1,
           symbol,
@@ -378,7 +383,8 @@ function inspectList(raw, options) {
   const rows = []
   let skipped = 0
 
-  for (const item of placements) {
+  for (let placementIndex = 0; placementIndex < placements.length; placementIndex += 1) {
+    const item = placements[placementIndex]
     const type = item?.type ?? 'Unknown'
     if (only && !only.has(type)) {
       skipped += 1
@@ -387,6 +393,9 @@ function inspectList(raw, options) {
     const origin = pointOf(item.location)
     const row = {
       t: type.slice(0, 4),
+      // page_edit select.index 用的就是 page.AllPlacements 的 0 基下标 —— 与这里的
+      // placements 数组顺序一致；把原下标给出来，模型不用自己数（C-17.2）。
+      i: placementIndex,
       x: origin ? round(origin[0]) : null,
       y: origin ? round(origin[1]) : null,
     }

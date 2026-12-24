@@ -17,6 +17,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync } from '
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { previewRoot } from '../../../sw-runner/live.js';
 
 export const S3DM_MAGIC = 'S3DM';
 /** v2：新增可选 buffers（faceEdge）+ header.precision/faceEdgeCount；v1 数据仍然可读（缺字段即降级）。 */
@@ -407,7 +408,7 @@ export function localDataRoot() {
 }
 
 export function cacheDir() {
-  return path.join(localDataRoot(), 'cache');
+  return path.join(previewRoot(), 'cache');
 }
 
 export function annotationDir() {
@@ -451,7 +452,7 @@ export function cacheKeyFor({
   const normalizedPath = path.resolve(String(filePath)).toLowerCase();
   const key = sha1(
     `${normalizedPath}|${Math.round(Number(mtimeMs) || 0)}|${Math.round(Number(bytes) || 0)}|${deflection}|` +
-      `ang:${angularDeflection}|crease:${creaseAngle}|` +
+      `ang:${angularDeflection}|crease:${creaseAngle}|solids:1|` +
       `max:${Math.round(Number(maxTriangles) || 0)}`,
   );
   return key;

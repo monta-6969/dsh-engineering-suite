@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 
 /**
@@ -24,8 +24,34 @@ import { basename, dirname, join } from 'node:path'
 export const LIVE_SCHEMA_VERSION = 1
 const MAX_DESIGNS = 40
 
+// live.json 是**跨进程**共享的（每个 MCP 会话一个 server 进程，宿主 review-gate 还会
+// 同时读它），所以每一次「读 → 改 → 写」都必须在跨进程锁里做。旧实现只有原子
+// rename、没有锁：两个会话同时 bump/recordImage 时，后写的那个把自己读到的旧快照
+// 整个盖回去，另一个会话的记录就凭空消失（S1 lost update）。只有 rename 不够：
+// 它保证文件不半截，但不保证更新不丢。
+const LOCK_WAIT_MS = 15
+// 锁的持有窗口只有一次小文件读改写（毫秒级）。超过 STALE_MS 的锁视为持锁进程
+// 已崩/被杀留下的；超时（TIMEOUT_MS > STALE_MS）时明确抛 LIVE_LOCK_TIMEOUT，
+// 不静默丢更新。
+const LOCK_STALE_MS = 3000
+const LOCK_TIMEOUT_MS = 8000
+
 function livePath(dataDir) {
   return join(dataDir, 'review', 'live.json')
+}
+
+function lockPath(dataDir) {
+  return `${livePath(dataDir)}.lock`
+}
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {
+    // Atomics.wait 不可用时退化为短暂忙等（只在锁竞争时才走）。
+    const until = Date.now() + ms
+    while (Date.now() < until) { /* spin */ }
+  }
 }
 
 function readStore(dataDir) {
@@ -39,16 +65,109 @@ function readStore(dataDir) {
 
 function writeStore(dataDir, store) {
   const file = livePath(dataDir)
+  mkdirSync(dirname(file), { recursive: true })
+  // 临时文件名带 pid + 随机数：同一进程里两个写入也不会撞同一个 tmp。
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`
   try {
-    mkdirSync(dirname(file), { recursive: true })
-    const tmp = `${file}.${process.pid}.tmp`
     writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8')
     renameSync(tmp, file)
-    return true
-  } catch {
-    // 记账失败永远不影响工具调用本身。
-    return false
+  } catch (error) {
+    try { unlinkSync(tmp) } catch {}
+    const failure = new Error(`LIVE_WRITE_FAILED: live.json 写入失败：${error?.message ?? error}`)
+    failure.code = 'LIVE_WRITE_FAILED'
+    failure.cause = error
+    throw failure
   }
+}
+
+/**
+ * 取得 live.json 的跨进程锁（`open(..., 'wx')` 的排他创建）。
+ *
+ * 返回 { release }；拿不到锁且超过等待上限时抛 LIVE_LOCK_TIMEOUT（带 lockFile 与
+ * timeoutMs）。调用方要么把它当记账失败上报、要么让工具结果照常返回 —— 但绝不能
+ * 在没有锁的情况下继续写，否则又回到 lost update。
+ */
+export function acquireLiveLock(dataDir, { timeoutMs = LOCK_TIMEOUT_MS, staleMs = LOCK_STALE_MS, file = lockPath(dataDir) } = {}) {
+  mkdirSync(dirname(file), { recursive: true })
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0)
+  const timeoutFailure = () => {
+    const failure = new Error(
+      `LIVE_LOCK_TIMEOUT: ${file} 被占用超过 ${timeoutMs}ms，放弃这次 live.json 更新（没有丢失其他进程的写入）`,
+    )
+    failure.code = 'LIVE_LOCK_TIMEOUT'
+    failure.detail = { lockFile: file, timeoutMs, staleMs }
+    return failure
+  }
+  const waitOrTimeout = () => {
+    if (Date.now() >= deadline) throw timeoutFailure()
+    sleepSync(LOCK_WAIT_MS + Math.floor(Math.random() * 10))
+  }
+  for (;;) {
+    try {
+      const fd = openSync(file, 'wx')
+      try {
+        writeSync(fd, `${process.pid}\n${Date.now()}\n`)
+      } catch { /* 锁内容只用于诊断；创建成功本身就是锁 */ }
+      closeSync(fd)
+      let released = false
+      return {
+        file,
+        release() {
+          if (released) return
+          released = true
+          try { unlinkSync(file) } catch { /* 已被当作 stale 清掉也没关系 */ }
+        },
+      }
+    } catch (error) {
+      // 锁文件被别的进程创建/释放/回收的瞬间，Windows 的 open(..., 'wx') 可能短暂
+      // 返回 EPERM / EACCES / EBUSY，而不是 EEXIST。这是竞争，不是权限错误：
+      // 与 EEXIST 一样进入等待/超时逻辑；其他 errno 才是真的失败。
+      if (!['EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) throw error
+      let stale = false
+      try {
+        const stat = statSync(file)
+        stale = Date.now() - stat.mtimeMs > staleMs
+      } catch {
+        // 锁在这一瞬间被释放了（或瞬时 EPERM 时还看不到文件）：稍等重试，别热转。
+        waitOrTimeout()
+        continue
+      }
+      if (stale) {
+        try { unlinkSync(file) } catch { /* 别人先清了 */ }
+        continue
+      }
+      waitOrTimeout()
+    }
+  }
+}
+
+/** 在跨进程锁里执行 fn（给需要额外读写的调用方用）；fn 抛错时锁一定释放。 */
+export function withLiveLock(dataDir, fn, options = {}) {
+  const lock = acquireLiveLock(dataDir, options)
+  try {
+    return fn()
+  } finally {
+    lock.release()
+  }
+}
+
+/**
+ * 带锁的「读 → 改 → 写」。update(previous, store) 返回新的 design 记录；
+ * 返回 null 表示这次没有可记的事实（不写盘）。写失败/拿不到锁时抛错，不吞。
+ */
+export function updateLiveRecord({ dataDir, designId, update }) {
+  if (typeof designId !== 'string' || designId.length === 0) return null
+  if (typeof update !== 'function') throw new TypeError('updateLiveRecord requires update(previous, store)')
+  return withLiveLock(dataDir, () => {
+    const store = readStore(dataDir)
+    const previous = store.designs[designId] ?? { designId, revision: 0, images: [] }
+    const next = update(previous, store)
+    if (next === null || typeof next !== 'object') return null
+    store.designs[designId] = next
+    prune(store)
+    writeStore(dataDir, store)
+    return next
+  })
 }
 
 function prune(store) {
@@ -111,18 +230,17 @@ export function normalizeImageOrigin(value) {
 export function bumpRevision({ dataDir, designId, documentPath, designKey }) {
   const id = designId ?? designKey
   if (typeof id !== 'string' || id.length === 0) return null
-  const store = readStore(dataDir)
-  const previous = store.designs[id] ?? { designId: id, revision: 0, images: [] }
-  const next = {
-    ...previous,
+  return updateLiveRecord({
+    dataDir,
     designId: id,
-    revision: (previous.revision ?? 0) + 1,
-    ...(typeof documentPath === 'string' && documentPath.length > 0 ? { documentPath } : {}),
-    updatedAt: new Date().toISOString(),
-  }
-  store.designs[id] = next
-  writeStore(dataDir, prune(store))
-  return next
+    update: (previous) => ({
+      ...previous,
+      designId: id,
+      revision: (previous.revision ?? 0) + 1,
+      ...(typeof documentPath === 'string' && documentPath.length > 0 ? { documentPath } : {}),
+      updatedAt: new Date().toISOString(),
+    }),
+  })
 }
 
 /** 记一张当前 revision 的图。同一路径同一 revision 不重复记。
@@ -136,32 +254,33 @@ export function recordImage({ dataDir, designId, designKey, documentPath, imageP
   if (typeof id !== 'string' || id.length === 0) return null
   if (typeof imagePath !== 'string' || imagePath.length === 0) return null
   if (!existsSync(imagePath)) return null
-  const store = readStore(dataDir)
-  const previous = store.designs[id] ?? { designId: id, revision: 0, images: [] }
-  const revision = previous.revision ?? 0
-  const resolvedOrigin = normalizeImageOrigin(origin) ?? originFromImagePath(imagePath) ?? 'mcp'
-  const images = (previous.images ?? []).filter((item) => item.path !== imagePath)
-  images.push({
-    path: imagePath,
-    atRevision: revision,
-    at: new Date().toISOString(),
-    // origin 只有四种：capture / compare / figure / mcp（认不出来才 mcp）。
-    // 老数据没有这一项，读的人必须能接受缺失（review-gate 会按文件名再推一次）。
-    origin: resolvedOrigin,
-    ...(typeof view === 'string' && view.length > 0 ? { view } : {}),
-    ...(typeof caption === 'string' && caption.length > 0 ? { caption } : {}),
-  })
-  const next = {
-    ...previous,
+  return updateLiveRecord({
+    dataDir,
     designId: id,
-    revision,
-    ...(typeof documentPath === 'string' && documentPath.length > 0 ? { documentPath } : {}),
-    images: images.slice(-8),
-    updatedAt: new Date().toISOString(),
-  }
-  store.designs[id] = next
-  writeStore(dataDir, prune(store))
-  return next
+    update: (previous) => {
+      const revision = previous.revision ?? 0
+      const resolvedOrigin = normalizeImageOrigin(origin) ?? originFromImagePath(imagePath) ?? 'mcp'
+      const images = (previous.images ?? []).filter((item) => item.path !== imagePath)
+      images.push({
+        path: imagePath,
+        atRevision: revision,
+        at: new Date().toISOString(),
+        // origin 只有四种：capture / compare / figure / mcp（认不出来才 mcp）。
+        // 老数据没有这一项，读的人必须能接受缺失（review-gate 会按文件名再推一次）。
+        origin: resolvedOrigin,
+        ...(typeof view === 'string' && view.length > 0 ? { view } : {}),
+        ...(typeof caption === 'string' && caption.length > 0 ? { caption } : {}),
+      })
+      return {
+        ...previous,
+        designId: id,
+        revision,
+        ...(typeof documentPath === 'string' && documentPath.length > 0 ? { documentPath } : {}),
+        images: images.slice(-8),
+        updatedAt: new Date().toISOString(),
+      }
+    },
+  })
 }
 
 /** 记一次确定性核对（inspect action="verify"）的结果，挂到当前 revision 上。
@@ -179,35 +298,36 @@ export function recordVerify({ dataDir, designId, designKey, documentPath, verif
   const id = designId ?? designKey
   if (typeof id !== 'string' || id.length === 0) return null
   if (verify === null || typeof verify !== 'object') return null
-  const store = readStore(dataDir)
-  const previous = store.designs[id] ?? { designId: id, revision: 0, images: [] }
-  const revision = previous.revision ?? 0
-  const checks = Array.isArray(verify.checks) ? verify.checks : []
-  const unmeasured = Array.isArray(verify.unmeasured)
-    ? verify.unmeasured
-    : checks.filter((item) => item?.status === 'unmeasured')
-  const next = {
-    ...previous,
+  return updateLiveRecord({
+    dataDir,
     designId: id,
-    revision,
-    ...(typeof documentPath === 'string' && documentPath.length > 0 ? { documentPath } : {}),
-    verify: {
-      status: typeof verify.status === 'string' ? verify.status : null,
-      // 逐条核对结果原样留着：回注要能说出「哪一条没量到、候选是什么」。
-      checks,
-      unmeasured,
-      revision,
-      at: typeof verify.at === 'string' && verify.at.length > 0 ? verify.at : new Date().toISOString(),
-      ...(typeof verify.summary === 'string' && verify.summary.length > 0
-        ? { summary: verify.summary.slice(0, 400) }
-        : {}),
-      checkCount: Number.isFinite(Number(verify.checkCount)) ? Number(verify.checkCount) : checks.length,
+    update: (previous) => {
+      const revision = previous.revision ?? 0
+      const checks = Array.isArray(verify.checks) ? verify.checks : []
+      const unmeasured = Array.isArray(verify.unmeasured)
+        ? verify.unmeasured
+        : checks.filter((item) => item?.status === 'unmeasured')
+      return {
+        ...previous,
+        designId: id,
+        revision,
+        ...(typeof documentPath === 'string' && documentPath.length > 0 ? { documentPath } : {}),
+        verify: {
+          status: typeof verify.status === 'string' ? verify.status : null,
+          // 逐条核对结果原样留着：回注要能说出「哪一条没量到、候选是什么」。
+          checks,
+          unmeasured,
+          revision,
+          at: typeof verify.at === 'string' && verify.at.length > 0 ? verify.at : new Date().toISOString(),
+          ...(typeof verify.summary === 'string' && verify.summary.length > 0
+            ? { summary: verify.summary.slice(0, 400) }
+            : {}),
+          checkCount: Number.isFinite(Number(verify.checkCount)) ? Number(verify.checkCount) : checks.length,
+        },
+        updatedAt: new Date().toISOString(),
+      }
     },
-    updatedAt: new Date().toISOString(),
-  }
-  store.designs[id] = next
-  writeStore(dataDir, prune(store))
-  return next
+  })
 }
 
 /**
@@ -221,26 +341,27 @@ export function recordVerify({ dataDir, designId, designKey, documentPath, verif
  */
 export function recordDeliveryApproval({ dataDir, designId, documentPath, kind, path, bytes }) {
   if (typeof designId !== 'string' || designId.length === 0) return null
-  const store = readStore(dataDir)
-  const previous = store.designs[designId] ?? { designId, revision: 0, images: [] }
-  const revision = previous.revision ?? 0
-  const next = {
-    ...previous,
+  return updateLiveRecord({
+    dataDir,
     designId,
-    revision,
-    ...(typeof documentPath === 'string' && documentPath.length > 0 ? { documentPath } : {}),
-    delivery: {
-      approvedAtRevision: revision,
-      at: new Date().toISOString(),
-      kind: typeof kind === 'string' ? kind : null,
-      path: typeof path === 'string' ? path : null,
-      bytes: Number.isFinite(Number(bytes)) ? Number(bytes) : null,
+    update: (previous) => {
+      const revision = previous.revision ?? 0
+      return {
+        ...previous,
+        designId,
+        revision,
+        ...(typeof documentPath === 'string' && documentPath.length > 0 ? { documentPath } : {}),
+        delivery: {
+          approvedAtRevision: revision,
+          at: new Date().toISOString(),
+          kind: typeof kind === 'string' ? kind : null,
+          path: typeof path === 'string' ? path : null,
+          bytes: Number.isFinite(Number(bytes)) ? Number(bytes) : null,
+        },
+        updatedAt: new Date().toISOString(),
+      }
     },
-    updatedAt: new Date().toISOString(),
-  }
-  store.designs[designId] = next
-  writeStore(dataDir, prune(store))
-  return next
+  })
 }
 
 /**
@@ -257,19 +378,18 @@ export function recordDeliveryApproval({ dataDir, designId, documentPath, kind, 
 export function recordDocumentTitle({ dataDir, designId, title, documentPath }) {
   if (typeof designId !== 'string' || designId.length === 0) return null
   if (typeof title !== 'string' || title.trim().length === 0) return null
-  const store = readStore(dataDir)
-  const previous = store.designs[designId] ?? { designId, revision: 0, images: [] }
-  const next = {
-    ...previous,
+  return updateLiveRecord({
+    dataDir,
     designId,
-    revision: previous.revision ?? 0,
-    documentTitle: title.trim(),
-    ...(typeof documentPath === 'string' && documentPath.length > 0 ? { documentPath } : {}),
-    updatedAt: new Date().toISOString(),
-  }
-  store.designs[designId] = next
-  writeStore(dataDir, prune(store))
-  return next
+    update: (previous) => ({
+      ...previous,
+      designId,
+      revision: previous.revision ?? 0,
+      documentTitle: title.trim(),
+      ...(typeof documentPath === 'string' && documentPath.length > 0 ? { documentPath } : {}),
+      updatedAt: new Date().toISOString(),
+    }),
+  })
 }
 
 /** 按 designId 读一条原始记录；没有就是 null（不猜、不取最新）。 */

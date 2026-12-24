@@ -5,7 +5,7 @@
 // 真正的实例驱动。
 import net from 'node:net'
 import { createHash } from 'node:crypto'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import { join, resolve, dirname } from 'node:path'
 import { homedir } from 'node:os'
@@ -13,6 +13,8 @@ import { fileURLToPath } from 'node:url'
 import { brokerPipeName, encodeMessage, LineDecoder, BROKER_PROTOCOL_VERSION, requestClientId } from './protocol.mjs'
 import { JobStore, JobStoreError } from '../jobs.mjs'
 import { Worker } from './workers.mjs'
+import { probeBridge as runProbeBridge } from './probe-bridge.mjs'
+import { resolveLaunchTarget } from './launch-target.mjs'
 import {
   InstanceManager,
   MAINTENANCE_INTERVAL_MS,
@@ -54,6 +56,12 @@ function clientAlive(clientId) {
   if (!match) return true
   try { process.kill(Number(match[1]), 0); return true } catch { return false }
 }
+// 不在这里安装 process.on('uncaughtException') 兜底继续跑：那会把真实的编程错误
+// 连同半损坏的状态一起吞掉，问题只会延后、更难点查。子进程标准流的未捕获异常
+// 已在源头处理（Worker：workers.mjs；探针：probe-bridge.mjs；launcher/窗口采样器
+// 的 stdout 也各自挂了 error 监听）；剩下的未捕获异常应当视为 bug，让 broker 退出、
+// 由客户端重连。
+//
 // broker 退出（正常关停、被 kill、父进程消失）时不要把 SwBridge.exe 留在后台。
 for (const signal of ['exit', 'SIGTERM', 'SIGINT']) {
   process.on(signal, () => {
@@ -96,7 +104,10 @@ function forceStopProcess(instancePid) {
   const pid = Number(instancePid)
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
-    execFileSync('powershell', ['-NoProfile', '-Command', `Stop-Process -Id ${pid} -Force`], { stdio: 'ignore' })
+    if (process.env.SW_MCP_BACKGROUND === '1') {
+      execFileSync(workerCommand()[0], ['--check-background', String(pid)], { stdio:'ignore', timeout:5000, windowsHide:true })
+    }
+    execFileSync('powershell', ['-NoProfile', '-Command', `Stop-Process -Id ${pid} -Force`], { stdio: 'ignore', windowsHide:true })
     return true
   } catch {
     return false
@@ -134,42 +145,10 @@ function workerFor(instancePid) {
  * （136 条 ATTACHED_BY_ACTIVE_OBJECT 全部是 pid 22076）。现在命令里带 --no-attach：
  * 桥接器在该模式下只会枚举 ROT，任何 attach 尝试都直接抛 INSTANCE_NOT_BOUND。 */
 function probeBridge(op, args = {}, timeoutMs = 15_000) {
-  return new Promise((resolvePromise) => {
-    const command = workerCommand().filter((part) => part !== '--worker')
-    command.push('--no-attach')
-    let child
-    try {
-      child = spawn(command[0], command.slice(1), { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
-    } catch (error) {
-      resolvePromise({ error: error.message })
-      return
-    }
-    let out = ''
-    let settled = false
-    const finish = (value) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      try { child.kill() } catch { }
-      resolvePromise(value)
-    }
-    const timer = setTimeout(() => finish({ error: 'BRIDGE_PROBE_TIMEOUT' }), timeoutMs)
-    child.stdout.setEncoding('utf8')
-    child.stdout.on('data', (chunk) => {
-      out += chunk
-      const line = out.split('\n').find((item) => item.trim().length > 0)
-      if (!line) return
-      try {
-        const parsed = JSON.parse(line)
-        finish({ ...parsed, error: parsed.ok === false ? parsed.code ?? 'BRIDGE_ERROR' : null })
-      } catch {
-        // 等下一行；桥接器可能先打日志。
-      }
-    })
-    child.on('error', (error) => finish({ error: error.message }))
-    child.on('exit', () => finish({ error: 'BRIDGE_PROBE_EXITED' }))
-    child.stdin.write(`${JSON.stringify({ id: 1, op, ...args })}\n`)
-  })
+  const command = workerCommand().filter((part) => part !== '--worker')
+  command.push('--no-attach')
+  // 实现（stdin/stdout error 监听 + 清理）在 probe-bridge.mjs，可离线单测（S5）。
+  return runProbeBridge({ command, op, args, timeoutMs })
 }
 
 function probeInstances(timeoutMs = 15_000) {
@@ -177,17 +156,11 @@ function probeInstances(timeoutMs = 15_000) {
 }
 
 // ------------------------------------------------------ 启动目标 / 启动 / 盯守
-// 桌面快捷方式在本机的目标是一个 MSI 广告入口，从 detached 进程里 Start-Process
-// 它只会退出而不落进程（实测 0 个 SLDWORKS），所以优先直接起 SLDWORKS.exe。
-const DEFAULT_SW_EXE = 'C:\\Program Files\\SOLIDWORKS Corp\\SOLIDWORKS\\SLDWORKS.exe'
-const DEFAULT_SW_LNK = 'C:\\Users\\mota\\Desktop\\sw\\SOLIDWORKS Design 2026.lnk'
-
-/** 解析要启动的目标：SW_MCP_SW_EXE → SLDWORKS.exe → 桌面快捷方式。 */
-function resolveLaunchTarget() {
-  const exe = process.env.SW_MCP_SW_EXE ?? DEFAULT_SW_EXE
-  const target = process.env.SW_MCP_SW_LAUNCH ?? (existsSync(exe) ? exe : DEFAULT_SW_LNK)
-  return { target, kind: target.toLowerCase().endsWith('.exe') ? 'exe' : 'lnk', exePath: exe }
-}
+// 启动目标解析在 launch-target.mjs（C5）：env 覆盖 → 常见 Program Files 安装 →
+// 注册表 Install 目录 → 公共/用户桌面 → 公共/用户开始菜单。这里不再写死任何
+// 作者桌面路径；全部落空时返回 SW_LAUNCH_TARGET_NOT_FOUND 与候选，不 spawn。
+// （注意：桌面快捷方式在本机可能指向 MSI 广告入口，detached 下 Start-Process 只会
+// 退出不落进程，所以能直接找到 SLDWORKS.exe 时一定优先 exe。）
 
 // PowerShell 的 Start-Process 在收到含反斜杠的 -FilePath 时偶尔报
 // InvalidOperationException（同一路径改成 / 就成功），这里统一用正斜杠。
@@ -201,9 +174,37 @@ const psPath = (value) => value.replace(/'/g, "''").replace(/\\/g, '/')
 function launchSolidworks() {
   const resolved = resolveLaunchTarget()
   const target = resolved.target
+  if (!target) {
+    // 找不到入口就绝不能进 Start-Process：旧代码此时会去试写死的作者桌面路径。
+    return Promise.resolve({
+      launched: false,
+      target: null,
+      pid: 0,
+      code: 'SW_LAUNCH_TARGET_NOT_FOUND',
+      error: resolved.message ?? '找不到 SOLIDWORKS 启动入口',
+      candidates: resolved.candidates ?? [],
+    })
+  }
+  if (process.env.SW_MCP_BACKGROUND === '1') {
+    // A shell shortcut may activate an existing interactive window. Only
+    // the bridge can create a fresh process on the dedicated desktop.
+    if (resolved.kind !== 'exe') return Promise.resolve({
+      launched:false, target, code:'SW_BACKGROUND_EXE_REQUIRED', error:'后台建模需要 SLDWORKS.exe 的完整路径。',
+    })
+    return new Promise(resolveLaunch => {
+      execFile(workerCommand()[0], ['--start-background', target], {
+        timeout:20000, windowsHide:true, encoding:'utf8', cwd:dirname(target),
+      }, (error, stdout, stderr) => {
+        const pid = Number(/^PID=(\d+)\s*$/m.exec(stdout)?.[1])
+        if (!error && pid > 0) resolveLaunch({launched:true, target, pid, background:true})
+        else resolveLaunch({launched:false, target, code:'SW_BACKGROUND_UNAVAILABLE',
+          error:String(stderr || error?.message || '后台实例未返回进程号。').trim().slice(0,350)})
+      })
+    })
+  }
   const workingDirectory = resolved.kind === 'exe' ? dirname(target) : null
   const file = psPath(target)
-  const start = (extra) => `Start-Process -FilePath '${file}'`
+  const start = (extra) => `Start-Process -WindowStyle Hidden -FilePath '${file}'`
     + (workingDirectory ? ` -WorkingDirectory '${psPath(workingDirectory)}'` : '')
     + extra
   const script = [
@@ -251,6 +252,10 @@ function launchSolidworks() {
       const pidMatch = /PID=(\d+)/.exec(out)
       if (pidMatch) finish({ launched: true, target, pid: Number(pidMatch[1]) })
     })
+    // stdout 的 error 不监听会变成未捕获异常（与 C3 同类）。管道读坏了拿不到 PID，
+    // 但启动可能已经发出：按「pid 未知、交给 ROT 盯守」处理，和超时分支一致。
+    child.stdout.on('error', (error) => finish({ launched: true, target, pid: 0, warning: 'STDOUT_FAILED',
+      detail: error?.message ?? String(error) }))
     child.on('error', (error) => finish({ launched: false, target, error: error.message }))
     child.on('exit', () => {
       const pidMatch = /PID=(\d+)/.exec(out)
@@ -271,6 +276,20 @@ function launchSolidworks() {
 // 输出，broker 侧按 UTF-8 解码就把中文对话框正文全变成「����」。这里在写任何输出
 // 之前显式把 [Console]::OutputEncoding 设成 UTF-8（无 BOM），文本统一走
 // GetWindowTextLengthW + GetWindowTextW（Unicode API），不再 ANSI/UTF-8 混用。
+// Both the sampler and dialog responder must enumerate the same desktop
+// as the lease. If it is unavailable, skip the operation.
+const desktopEnumeration = String.raw`
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr OpenDesktop(string name, uint flags, bool inherit, uint access);
+  [DllImport("user32.dll")] static extern bool EnumDesktopWindows(IntPtr desktop, EnumProc cb, IntPtr param);
+  [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
+  static bool EnumerateSwWindows(EnumProc cb, IntPtr param) {
+    if (Environment.GetEnvironmentVariable("SW_MCP_BACKGROUND") != "1") return EnumWindows(cb, param);
+    IntPtr desk = OpenDesktop("DSH_SW_MCP_v1", 0, false, 1);
+    if (desk == IntPtr.Zero) return false;
+    try { return EnumDesktopWindows(desk, cb, param); }
+    finally { CloseDesktop(desk); }
+  }`
 const WINDOW_PROBE_PS = String.raw`
 $ErrorActionPreference = 'SilentlyContinue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
@@ -281,7 +300,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 public static class SwWinProbe {
   delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
-  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
+  ${desktopEnumeration}
   [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr lParam);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
@@ -327,7 +346,7 @@ public static class SwWinProbe {
   public static void Scan(int targetPid) {
     Last = new List<WinInfo>();
     LastDialogs = new List<IntPtr>();
-    EnumWindows((h, l) => {
+    EnumerateSwWindows((h, l) => {
       uint pid; GetWindowThreadProcessId(h, out pid);
       if ((int)pid != targetPid) return true;
       var w = new WinInfo();
@@ -496,7 +515,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 public static class SwPromptClicker {
   delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
-  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
+  ${desktopEnumeration}
   [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr lParam);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
@@ -539,7 +558,7 @@ public static class SwPromptClicker {
   public static string Click(int targetPid, string want) {
     int dialogs = 0;
     var clicked = new List<string>();
-    EnumWindows((h, l) => {
+    EnumerateSwWindows((h, l) => {
       uint pid; GetWindowThreadProcessId(h, out pid);
       if ((int)pid != targetPid) return true;         // 只认本次 lease 的进程
       if (Cls(h) != "#32770") return true;            // 只认模态对话框
@@ -624,6 +643,7 @@ function clickPromptButton({ pid, button } = {}) {
         })
       } catch { /* 半行/坏行：等下一行或超时 */ }
     })
+    child.stdout.on('error', (error) => finish({ ok: false, error: `CLICK_STDOUT_FAILED: ${error?.message ?? error}`, clicked: [] }))
     child.on('error', (error) => finish({ ok: false, error: error.message, clicked: [] }))
     child.on('exit', () => finish({ ok: false, error: 'CLICK_EXITED', clicked: [] }))
   })
@@ -745,6 +765,7 @@ function startWindowSampler(instancePid, { durationMs = 120_000, intervalMs = 2_
       try { state.latest = parseWindowSample(JSON.parse(line), pid) } catch { /* 半行/坏行忽略，下一帧再说 */ }
     }
   })
+  child.stdout.on('error', (error) => { state.error = error?.message ?? String(error); state.closed = true })
   child.on('error', (error) => { state.error = error.message })
   child.on('exit', () => { state.closed = true })
   state.stop = () => { try { child.kill() } catch { /* 已经退了 */ } state.closed = true }

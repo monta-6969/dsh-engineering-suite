@@ -74,7 +74,7 @@ try:
     from OCP.IFSelect import IFSelect_RetDone
     from OCP.Interface import Interface_Static
     from OCP.STEPControl import STEPControl_Reader
-    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_REVERSED
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_REVERSED, TopAbs_SOLID
     from OCP.TopExp import TopExp, TopExp_Explorer
     from OCP.TopLoc import TopLoc_Location
     from OCP.TopoDS import TopoDS
@@ -229,6 +229,90 @@ def read_step(path):
         return shape
     finally:
         shutil.rmtree(temporary_dir, ignore_errors=True)
+
+
+def read_assembly(filename):
+    """Read once with XCAF. Keep instance locations when walking nested assemblies."""
+    from OCP.TCollection import TCollection_ExtendedString
+    from OCP.TDocStd import TDocStd_Document
+    from OCP.TDataStd import TDataStd_Name
+    from OCP.TDF import TDF_Label
+    from OCP.STEPCAFControl import STEPCAFControl_Reader
+    from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool as Tool
+    try:
+        from OCP.collections import Sequence_TDF_Label as Labels
+    except ImportError:
+        from OCP.TDF import TDF_LabelSequence as Labels
+
+    reader = STEPCAFControl_Reader()
+    reader.SetNameMode(True)
+    reader.SetColorMode(False)
+    doc = TDocStd_Document(TCollection_ExtendedString("XmlXCAF"))
+    if reader.ReadFile(filename) != IFSelect_RetDone or not reader.Transfer(doc):
+        raise ValueError("STEP transfer")
+    roots = Labels()
+    XCAFDoc_DocumentTool.ShapeTool_s(doc.Main()).GetFreeShapes(roots)
+    if roots.Length() != 1:
+        raise ValueError("multiple roots")
+    root = roots.Value(1)
+    shape = Tool.GetShape_s(root)
+    parts, leaves = [], []
+
+    def visit(instance, location, parent, depth):
+        if depth > 80 or len(parts) >= 50000:
+            raise ValueError("assembly nesting")
+        ref = TDF_Label()
+        label = instance
+        if Tool.GetReferredShape_s(instance, ref):
+            label = ref
+            location = location.Multiplied(Tool.GetLocation_s(instance))
+        children = Labels()
+        Tool.GetComponents_s(label, children)
+        if depth or not children.Length():
+            part_id = len(parts) + 1
+            attr = TDataStd_Name()
+            name = attr.Get().ToExtString() if label.FindAttribute(TDataStd_Name.GetID_s(), attr) else ""
+            if len(name) == 32 and all(c in "0123456789abcdef" for c in name.lower()):
+                name = ""
+            parts.append({"id": part_id, "parent": parent, "name": name[:180] or "实体 %d" % part_id,
+                          "assembly": bool(children.Length())})
+            parent = part_id
+        if not children.Length():
+            leaves.append((parent, Tool.GetShape_s(label).Moved(location)))
+        for i in range(1, children.Length() + 1):
+            visit(children.Value(i), location, parent, depth + 1)
+
+    visit(root, TopLoc_Location(), 0, 0)
+    return shape, parts, leaves
+
+
+def part_faces(shape, face_map, parts, leaves):
+    """Per-face IDs let the WebGL viewer mask triangles, picking and sectioning together."""
+    ShapeMap, _ = shape_map_types()
+    solids = ShapeMap()
+    TopExp.MapShapes_s(shape, TopAbs_SOLID, solids)
+
+    def assign(instances):
+        owners = [0] * face_map.Extent()
+        for part_id, body in instances:
+            faces = TopExp_Explorer(body, TopAbs_FACE)
+            while faces.More():
+                index = int(face_map.FindIndex(faces.Current()))
+                if index:
+                    owners[index - 1] = part_id
+                faces.Next()
+        return owners
+
+    owners = assign(leaves)
+    if not leaves or not all(owners) or (len(leaves) == 1 and solids.Extent() > 1):
+        leaves = [(i + 1, solids.FindKey(i + 1)) for i in range(solids.Extent())]
+        parts = [{"id": key, "name": "实体 %d" % key, "parent": 0, "assembly": False} for key, _ in leaves]
+        owners = assign(leaves)
+        if 0 in owners:
+            key = len(parts) + 1
+            parts.append({"id": key, "name": "曲面", "parent": 0, "assembly": False})
+            owners = [i or key for i in owners]
+    return parts, owners, solids.Extent()
 
 
 def shape_bbox(shape):
@@ -548,7 +632,11 @@ def build_mesh(in_path, out_path, deflection, source_path=None, max_triangles=No
     angular = max(0.01, min(math.pi, angular))
 
     use_mm_units()
-    shape = read_step(in_path)
+    try:
+        shape, parts, leaves = read_assembly(in_path)
+    except Exception:
+        # OCP without XCAF, multi-root STEP, or an unsupported product structure.
+        shape, parts, leaves = read_step(in_path), [], []
     bbox, center = shape_bbox(shape)
 
     warnings = []
@@ -584,6 +672,7 @@ def build_mesh(in_path, out_path, deflection, source_path=None, max_triangles=No
     face_map = ShapeMap()
     edge_map = ShapeMap()
     TopExp.MapShapes_s(shape, TopAbs_FACE, face_map)
+    parts, face_parts, solid_count = part_faces(shape, face_map, parts, leaves)
     TopExp.MapShapes_s(shape, TopAbs_EDGE, edge_map)
     edge_faces = EdgeFacesMap()
     TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, edge_faces)
@@ -601,6 +690,7 @@ def build_mesh(in_path, out_path, deflection, source_path=None, max_triangles=No
     for face_index in range(face_count):
         face = TopoDS.Face(face_map.FindKey(face_index + 1))
         entry = face_entry(face_index, face)
+        entry["partId"] = face_parts[face_index]
         location = TopLoc_Location()
         triangulation = None
         try:
@@ -835,6 +925,9 @@ def build_mesh(in_path, out_path, deflection, source_path=None, max_triangles=No
         "version": S3DM_VERSION,
         "units": "mm",
         "format": "step",
+        "solidCount": solid_count,
+        "partCount": sum(not part["assembly"] for part in parts),
+        "parts": parts,
         "source": {
             "path": source_path or in_path,
             "bytes": source_bytes,
@@ -909,6 +1002,8 @@ def build_mesh(in_path, out_path, deflection, source_path=None, max_triangles=No
         "out": out_path,
         "bytes": written,
         "seconds": round(elapsed, 3),
+        "solidCount": solid_count,
+        "partCount": header["partCount"],
         "bbox": bbox,
         "sizeMm": [rnd(value, 4) for value in sizes],
         "vertexCount": vertex_count,

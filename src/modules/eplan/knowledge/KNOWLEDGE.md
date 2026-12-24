@@ -110,7 +110,7 @@
 | `EPLAN_TIMEOUT` | 等满超时且确认没有对话框 | 按 message 给的日志路径查引导脚本日志与 EPLAN 日志 |
 | `NO_PROJECT` | EPLAN 里没开项目 | `workspace {"action":"open_project"}` 指定项目 |
 | `PROJECT_NOT_OPEN` | 指定的项目没打开 | 先 `open_project`；`project` 参数只认已打开的项目 |
-| `PROJECT_READONLY` | 项目只读 | 换项目，或请用户取消只读 |
+| `PROJECT_READONLY` | 项目只读，只有写操作被拒（`page_inspect`/`validate`/`export`/`symbol_catalog` 等读与 dryRun 仍可用） | 换项目、请用户取消只读，或只做查看/校验/导出 |
 | `PAGE_NOT_FOUND` | 页名不对 | `workspace {"action":"list_pages"}` 列出现有页名再填 |
 | `PAGE_EXISTS` | 页已存在 | 换页号；要接着往上画就传 `append=true` |
 | `BAD_PAGE_NAME` | 页名格式错 | 改写成 `=高层功能+安装位置/页号` |
@@ -177,7 +177,7 @@ node node_modules/dsh-eplan/setup.mjs        # 打印「全部就绪」即成功
 - 发请求前会先枚举 EPLAN 的对话框窗口，挡住了就直接返回 `EPLAN_BLOCKED_BY_DIALOG`，message 里带框的标题（最常见是启动时的「系统信息」）。
 - 有标准答案的已知框（检查相容性、系统消息）会先被自动应答掉；答完还挡着才报错。
 - 触发弹出的那一次请求查不到：框是在调用过程中弹出来的，所以它会等满超时才失败。
-- `EPLAN_TIMEOUT` 的 message 里带引导脚本日志路径（`C:\Users\Public\EPLAN\Data\eplan-mcp\bootstrap.log`）和 EPLAN 日志位置，重复出现就照这两处查。
+- `EPLAN_TIMEOUT` 的 message 里带引导脚本日志路径（`%LOCALAPPDATA%\eplan-mcp\bootstrap.log`）和 EPLAN 日志位置，重复出现就照这两处查。IPC 与日志已从旧的 `C:\Users\Public\EPLAN\Data\eplan-mcp\` 迁到当前用户目录：升级后要在 EPLAN 里重新注册最新引导脚本（`setup.mjs` / 重跑 install），旧 Public 固定协议不兼容。
 - 区分「EPLAN 关掉了」和「被压住」：`workspace {"action":"status"}` 能正常返回说明 EPLAN 还在；它也超时，就是模态框或启动还没完成。
 
 ## 打开页面弹「硬件错误:存储器访问受阻」

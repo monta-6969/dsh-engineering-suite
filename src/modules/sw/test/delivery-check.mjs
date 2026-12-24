@@ -10,7 +10,13 @@ const check = (name, ok, detail) => {
   else { fail += 1; console.log('FAIL ', name, JSON.stringify(detail ?? null)) }
 }
 
-const base = { designId: 'demo', revision: 3, lastMutationAt: Date.now(), images: [{ atRevision: 3, path: 'x.png' }] }
+// 2026-12-18：门禁现在要求「当前 revision 的图确实在磁盘上且非空」
+// （VIEW_MISSING_ON_DISK）。旧 fixture 用不存在的 'x.png'，断言的是 1.x 的
+// 「只看记录」语义 → 陈旧。这里改成真实临时图片文件，保留全部原断言。
+const dir = mkdtempSync(join(tmpdir(), 'delivery-check-'))
+const viewFile = join(dir, 'view.png')
+writeFileSync(viewFile, 'png-fixture')
+const base = { designId: 'demo', revision: 3, lastMutationAt: Date.now(), images: [{ atRevision: 3, path: viewFile }] }
 
 check('当前 revision 有图 → 通过', evaluateDeliveryEvidence(base).ok === true)
 const none = evaluateDeliveryEvidence({ ...base, images: [] })
@@ -18,7 +24,6 @@ check('没有图 → NO_CURRENT_VIEW', none.ok === false && none.code === 'NO_CU
 const oldOnly = evaluateDeliveryEvidence({ ...base, images: [{ atRevision: 2, path: 'old.png' }] })
 check('只有旧版本的图 → 仍然拒', oldOnly.ok === false && oldOnly.code === 'NO_CURRENT_VIEW')
 
-const dir = mkdtempSync(join(tmpdir(), 'delivery-check-'))
 const oldFile = join(dir, 'old.step')
 writeFileSync(oldFile, 'x')
 const past = new Date(Date.now() - 120000)

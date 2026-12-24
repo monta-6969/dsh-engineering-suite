@@ -134,21 +134,20 @@ export function resolveExternalAuth(config) {
   }
   const trimmed = typeof rawToken === 'string' ? rawToken.trim() : '';
   let token = trimmed;
-  if (trimmed !== '' && trimmed.length < MIN_TOKEN_LENGTH) {
+  // S6：含逗号或内部空白的 token **永远无法使用** —— readBearerToken 会拒绝
+  // 带逗号的 Authorization 头（防重复头合并的歧义），而 token 内部的空白会让
+  // /^\s*bearer\s+(\S+)\s*$/i 只能吃下前半截。以前只 warn、仍然 enabled，
+  // 配置看起来成功但外部访问全 401；现在按 fail-closed 直接当作未配置（enabled=false）。
+  if (trimmed !== '' && /[,\s]/.test(trimmed)) {
+    problems.push(
+      'extToken 含逗号或空白字符，无法作为 Bearer 凭据发送（Authorization 头会被当作歧义头拒绝）；已按未配置处理（外部访问关闭）。请改用不含空格与逗号的随机串，如 node -e "console.log(require(\'node:crypto\').randomBytes(32).toString(\'hex\'))"',
+    );
+    token = '';
+  } else if (trimmed !== '' && trimmed.length < MIN_TOKEN_LENGTH) {
     problems.push(
       `extToken 只有 ${trimmed.length} 个字符，短于下限 ${MIN_TOKEN_LENGTH}；已按未配置处理（外部访问关闭）`,
     );
     token = '';
-  }
-  // P3：含逗号或空白的 token 能「配置成功」但**永远无法使用** ——
-  // readBearerToken 会拒绝带逗号的 Authorization 头（防重复头合并的歧义），
-  // 而 token 内部的空白会让 /^\s*bearer\s+(\S+)\s*$/i 只能吃下前半截。
-  // 这里**不改变启用与否**（安全逻辑保持原样），只补一条可诊断的原因，
-  // 免得用户对着「token 配了却一直 401」排查半天。
-  if (token !== '' && /[,\s]/.test(token)) {
-    problems.push(
-      'extToken 含逗号或空白字符；这类 token 能生效但客户端永远带不上来（Authorization 头会被当作歧义头拒绝）。请改用不含空格与逗号的随机串，如 node -e "console.log(require(\'node:crypto\').randomBytes(32).toString(\'hex\'))"',
-    );
   }
 
   const normalized = normalizeScopes(source.extTokenScopes);
@@ -176,7 +175,9 @@ export function resolveExternalAuth(config) {
  */
 export function validateExtConfig(value) {
   const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-  const extToken = typeof source.extToken === 'string' ? source.extToken.trim() : '';
+  const trimmedToken = typeof source.extToken === 'string' ? source.extToken.trim() : '';
+  // S6：同样 fail-closed，归一化后的配置不保留永远发不出去的 token。
+  const extToken = /[,\s]/.test(trimmedToken) ? '' : trimmedToken;
   const { scopes } = normalizeScopes(source.extTokenScopes);
   return { value: { extToken, extTokenScopes: scopes } };
 }

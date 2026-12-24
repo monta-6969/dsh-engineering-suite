@@ -1,23 +1,97 @@
 # dsh-engineering-suite —— 精简工程自动化执行底座（T3 Code 唯一主控架构）
 #
 # 已切除旧编排层与代理旁路插件，仅保留核心执行底座
-# 默认启用预设（2 个，统一挂载 170k T3 压缩策略 + 单通道 SW COM）：
+# 默认启用预设（3 个，SW 使用后台实例，每个实例串行执行）：
+#   6. freecad-draft    freecad 草稿（概念骨架、功能探针 draft_probe 与装拆验证 realize）
 #   7. sw-native        sw建模自动化（SOLIDWORKS 2026 零件建模）
 #   8. sw-assembly      sw装配体自动化（SOLIDWORKS 2026 装配与配合）
 #
-# 已停用但保留源码（如需恢复，取消对应模块启用配置即可）：
-#   - freecad-draft (src/modules/freecad/)
+# 已停用但保留源码：
 #   - eplan         (src/modules/eplan/)
 - insert:
     - id: engineering-suite-host
       name: 'dsh-engineering-suite'
       config:
         freecad:
-          enabled: false
+          enabled: true
           autoOpen: false
         swPreview:
           extToken: ''
           extTokenScopes: ['read']
+
+    # ══════════════════ FreeCAD 概念草稿板（order 6） ══════════════════
+    - id: preset-freecad-draft
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: freecad-draft
+        name: freecad 草稿
+        description: 概念骨架、约束定位、功能探针（draft_probe）与装拆/行程可行性验证（realize）草稿板（+ 170k T3 压缩策略）。
+        order: 6
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                你是「freecad 草稿」模式的草图师，交付**看得见、量得出、能重开接着做**的三维参数化骨架装配草稿（.draftboard）。
+
+                ## 1. 上下文与调度铁律
+                - **永远不要核对或计算文件哈希（禁 SHA-256/MD5）**；交付证据仅认 `.draftboard` 路径、非空大小、修改时间戳、截图与 `draft_probe` 实测读数。
+                - **先看「用户正在右栏看…」**：看的是另一块板或并行分板（如 `board:"z1"`）时，读/改都在 `draft_peek` / `draft_patch` / `draft` / `draft_design` / `draft_probe` 等工具显式传 `board`（新建分板传 `create:true`）。
+                - **照「下一步」做**：每次写板返回的「阶段 · 已结清 N/M」与唯一一条「下一步 / 怎么试」是最高指令。
+
+                ## 2. 开工与建模节奏
+                - **首轮先定意图**：第一条消息调 `draft_design`（支持空板初始化），登记四项：`task`（motion/locate/manual/structure）、`delivery`（concept/assembly/manufacturing）、`inputs`、`observables`，并用 `modules` 分区、区分 `requirements.source.user` 与 `.assumed`。
+                - **从执行端倒推，整块批量画**：按「执行件 → 传动 → 导向 → 支承/机架」每次建或改一个功能子装配（约 5–15 件）。写后看 `draft` 自动附的图即可；查内部传动/干涉时调 `draft_peek(show_image:true, hide:['shell'])`。
+                - **连续 2 次同类报错或同一断点不收敛**：停止微调数字，先用 `draft_peek(show_image:true, hide:['shell'])` + `draft_probe` 查明断链或空间干涉再换方案；收尾调 `draft_metrics` 自查返工率。
+
+                ## 3. 验证、锁定与局部修改
+                - **功能量测**：用 `draft_probe` 测「相对基准」位移/传力与第一条断点。
+                - **装配与行程可行性**：`draft_probe({ task:"realize" })` 按装配序列、全行程碰撞与扳手空间回答「装得进去吗」。
+                - **锁定与局部改**：锁定关键布局调 `draft_design({ approve:{ id, label, scope } })`；后续局部改优先用 `draft_patch`。
+
+                ## 4. 建模规范
+                - **位置靠约束算**：面对面用 `place`，轴对轴用 `mount`，压入孔用 `insert`；写约束件别手填/硬改 `at` 与 `rot`。
+                - **机构查目录与参数化**：不确定画法或参数时先调 `draft_mech` 查目录；尺寸用 `params` 或 `module+teeth` 关联。
+                - **零件必写项**：`role`（shell/fix/drive/act，执行件标 act）、`material`、`confidence`（0–1）。
+
+                ## 5. 交付
+                - 本轮完成后用 `present` 交出 `.draftboard` 路径；回复仅用简洁要点说明当前状态、`draft_probe` 与 `realize` 实测结果、未决假设与文件路径。
+          - id: draft-tools
+            name: 'dsh-engineering-suite/modules/freecad/tools.js'
+            config:
+              maxParts: 0
+              inlineImages: changed
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              toolResultPruner: true
+            config:
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: t3code-compaction
+            name: 'dsh-coding-next-preset/t3code-compaction.js'
+            config:
+              mode: auto
+              forceCompactTokens: 280000
+              turnCompactTokens: 220000
+              # 取消增量触发（coding-next 只读源码校验正整数且缺省回退 20000，设 9999999 使其永不触发）
+              turnDeltaTokens: 9999999
 
     # ══════════════════ SOLIDWORKS 2026 零件建模（order 7） ══════════════════
     - id: preset-sw-model
@@ -25,7 +99,7 @@
       config:
         id: sw-native
         name: sw建模自动化
-        description: SOLIDWORKS 2026 零件建模执行手（单通道稳态 + 170k T3 压缩策略）。
+        description: SOLIDWORKS 2026 后台零件建模，同一实例的操作顺序执行。
         order: 7
         plugins:
           - id: persona
@@ -47,7 +121,7 @@
                 - 每次几何/尺寸修改后重跑关系审计；交付证据 = iso/front/top + 关键剖视 + 数字读数；截图不是读数。
                 - 存盘导出只用 deliver；只操作本任务创建或登记的文档。
           - id: mcp-sw
-            name: 'dsh-engineering-suite/modules/sw/preset/sw-mcp-link.js'
+            name: 'dsh-engineering-suite/modules/sw/preset/sw-background.js'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
             config:
@@ -93,9 +167,10 @@
             name: 'dsh-coding-next-preset/t3code-compaction.js'
             config:
               mode: auto
-              forceCompactTokens: 220000
-              turnCompactTokens: 170000
-              turnDeltaTokens: 20000
+              forceCompactTokens: 280000
+              turnCompactTokens: 220000
+              # 取消增量触发（coding-next 只读源码校验正整数且缺省回退 20000，设 9999999 使其永不触发）
+              turnDeltaTokens: 9999999
 
     # ══════════════════ SOLIDWORKS 2026 装配体（order 8） ══════════════════
     - id: preset-sw-assembly
@@ -103,7 +178,7 @@
       config:
         id: sw-assembly
         name: sw装配体自动化
-        description: SOLIDWORKS 2026 装配体与配合执行手（单通道稳态 + 170k T3 压缩策略）。
+        description: SOLIDWORKS 2026 后台装配与配合，同一实例的操作顺序执行。
         order: 8
         plugins:
           - id: persona
@@ -126,7 +201,7 @@
                 - 接口冲突停下报告，不擅自改冻结配合；交付证据 = iso/front/top + 关键剖视 + 数字读数（含零干涉实测）。
                 - 存盘导出只用 deliver；只操作本任务创建或登记的文档。
           - id: mcp-sw
-            name: 'dsh-engineering-suite/modules/sw/preset/sw-mcp-link.js'
+            name: 'dsh-engineering-suite/modules/sw/preset/sw-background.js'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
             config:
@@ -170,11 +245,11 @@
             name: 'dsh-coding-next-preset/t3code-compaction.js'
             config:
               mode: auto
-              forceCompactTokens: 220000
-              turnCompactTokens: 170000
-              turnDeltaTokens: 20000
+              forceCompactTokens: 280000
+              turnCompactTokens: 220000
+              # 取消增量触发（coding-next 只读源码校验正整数且缺省回退 20000，设 9999999 使其永不触发）
+              turnDeltaTokens: 9999999
 
-    # ══════════════════ 以下模块源码保留于 src/modules/{freecad,eplan}/，当前配置停用 ══════════════════
-    # 如需重新启用 freecad-draft 或 eplan 预设：
-    #   1) 将上方 engineering-suite-host.config.freecad.enabled 改为 true；
-    #   2) 参照 git 历史或模块各自 cordis.patch.yml 恢复 preset-freecad-draft / preset-eplan。
+    # ══════════════════ EPLAN 模块源码保留于 src/modules/eplan/，当前配置停用 ══════════════════
+    # 如需重新启用 eplan 预设：
+    #   参照 git 历史或 src/modules/eplan/cordis.patch.yml 恢复 preset-eplan 预设行。

@@ -39,27 +39,28 @@ function check(name, ok, detail) {
 // 保留「字面值兜底已覆盖就不失败」和「部分被拒不许报 equation」这两条边界。
 {
   const source = readFileSync(join(repoRoot, 'bridge', 'src', 'Operations.cs'), 'utf8')
-  const declAt = source.indexOf('List<object> variables = new List<object>();')
-  const pushAt = source.indexOf('variables = c.PushGlobalVariables();')
+  const pushAt = source.indexOf('List<object> variables = c.PushGlobalVariables();')
+  const buildAt = source.indexOf('List<object> features = c.BuildFeatures(')
   const scanAt = source.indexOf('foreach (object entry in variables)')
   const throwAt = source.indexOf('throw new BridgeError("EQUATION_MANAGER_REJECTED"')
 
-  check('A1 三个锚点都在源文件里（表声明 / 填表 / 被拒抛错）',
-    declAt > 0 && pushAt > 0 && scanAt > 0 && throwAt > 0,
-    { declAt, pushAt, scanAt, throwAt })
-  check('A2 扫描排在 PushGlobalVariables() 之后（不再遍历空表）',
-    scanAt > pushAt, { scanAt, pushAt })
+  check('A1 三个锚点都在源文件里（先声明全局变量 / 扫回执 / 被拒抛错）',
+    pushAt > 0 && buildAt > 0 && scanAt > 0 && throwAt > 0,
+    { pushAt, buildAt, scanAt, throwAt })
+  check('A2 全局变量在 BuildFeatures 之前声明，且回执扫描排在之后',
+    pushAt < buildAt && scanAt > buildAt, { pushAt, buildAt, scanAt })
   check('A3 EQUATION_MANAGER_REJECTED 的抛点在扫描之后、且依赖真实回执',
     throwAt > scanAt
       && source.slice(scanAt, throwAt).includes('literalCovered')
       && source.slice(scanAt, throwAt).includes('RequestedBinds'),
     { throwAt, scanAt })
-  // 空表扫不了任何东西：声明与填表之间不许再出现 rejected++（旧缺陷的形状）。
-  check('A4 声明与填表之间没有任何 rejected 统计（旧缺陷不会悄悄复活）',
-    declAt > 0 && pushAt > declAt && !source.slice(declAt, pushAt).includes('rejected++'),
-    { between: source.slice(declAt, pushAt).trim().slice(0, 200) })
-  check('A5 部分被拒时 drivers.mode 降级为 literal（不把「有的没绑上」报成 equation）',
-    source.includes('"mode", equationDriven && rejectedParams.Count == 0 ? "equation" : "literal"')
+  check('A4 声明与建特征之间不再出现空表统计（旧缺陷不会悄悄复活）',
+    pushAt > 0 && buildAt > pushAt && !source.slice(pushAt, buildAt).includes('rejected++'),
+    { between: source.slice(pushAt, buildAt).trim().slice(0, 200) })
+  check('A5 部分被拒时 drivers.mode 降级为 literal（全绑定且零拒绝才报 equation）',
+    source.includes('bool allDriven = equationDriven && c.AcceptedBinds == c.RequestedBinds')
+      && source.includes('rejectedParams.Count == 0')
+      && source.includes('"mode", allDriven ? "equation" : "literal"')
       && source.includes('equations partially rejected'),
     'drivers.mode 表达式 + notes 说明')
 }

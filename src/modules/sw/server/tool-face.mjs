@@ -18,15 +18,15 @@
  *  每条按同一个骨架写，模型不用猜：何时用｜前置｜参数与坐标｜返回什么｜下一步｜坑。
  *  只写与工具行为有关的事实，不写项目专用尺寸或偏好；场景配方在 skills 里。 */
 export const DESCRIPTIONS = {
-  catalog: '能力目录与任务模式。何时用：不知道某个能力/签名、或要按任务一次配好工具面时。'
-    + 'focus 按 part|modify|assembly|motion 配工具+技能+规则；activate 单独打开按需组（assembly / assembly_inspect / qa / workspace_ops / advanced_api / analysis / calculate / select / job / task / datum）；'
+  catalog: '能力目录与按需工具加载。何时用：不知道某个能力/签名、或需要打开按需工具组时。'
+    + 'activate 单独打开按需组（assembly / assembly_inspect / qa / workspace_ops / advanced_api / analysis / calculate / select / job / task / datum）；多小组共用 SW 服务时请一律用 activate（focus/deactivate 仅限单代理独占模式）；'
     + 'search/detail 查能力与参数；sources/probe 看桥接器版本与分派。前置：无。'
     + '返回：命中的能力/工具名、激活结果、已激活清单、activate 回包里的 unlocks/firstStep/pitfalls/budget。'
     + '下一步：用 activate 打开的那组工具。'
     + '坑：没 activate 就调按需工具 = MCP 未知工具；跨组 action 会被 schema 直接拒绝（不会自动转过去），别换着工具名猜。',
   model: '按 designId 规划、创建、构建、编辑或管理 SW 零件（装配/底层 API 属按需组，先 catalog action="activate"）。'
     + '何时用：新建/改尺寸/重建。前置：plan 通过（blockers 为空、assumptions 已确认）才 build。'
-    + '参数：definition 是唯一真源；坐标系为零件坐标，长度 mm。'
+    + '参数：definition 是唯一真源（单位 mm）：必须把草图写成独立 {kind:"sketch", id:"s1", plane:0|1|2, primitives:[...] 或 curves:[...], relations:[...]}，再由 extrude/cut/revolve/sweep/loft 用 profile:"s1" 引用（revolve 配合 axis:"centerline"|"X"|"Y"|"Z" 与 angle）。'
     + '返回：build 回 volume/boundingBox/bodies/holes/features/bindings，plan 回 blockers/assumptions/dimensions。'
     + '下一步：build 之后回读 inspect model，再 verify，最后 deliver。'
     + '坑：build 一次声明完整几何/尺寸/约束/语义参数；build 后 constraints dimensions 为 0 条 = 定义漏了尺寸，'
@@ -40,7 +40,7 @@ export const DESCRIPTIONS = {
     + '改过几何或尺寸之后必须重跑一次，旧读数不能当这一版的证据。'
     + '下一步：verify 不通过先改设计再重跑，不要靠重跑换运气。'
     + '坑：verify 的档位验收没记录的项记 unmeasured（不算通过）；装配档含组件数与干涉，零件会标 skipped。'
-    + '干涉读数依赖桥接器回 interference；当前桥接器没有实现它，这一行会记 unmeasured，不等于 0 干涉。',
+    + '干涉读数由桥接器原生 InterferenceDetectionManager 计算（返回 available/count/volumeMm3/coincidentCount/pairs；仅 volume>0 算干涉，贴面记在 coincidentCount，available=false 时记 unmeasured）。',
   constraints: '读取草图几何关系与尺寸约束；只做回读与补缺，不是改参数的入口。'
     + '何时用：回读草图关系与尺寸，或补图纸标注缺失的尺寸；改已有尺寸一律走 model action="edit"；'
     + 'build 后 dimensions 为 0 条先报缺口，不要用 add 反复补。'
@@ -51,8 +51,10 @@ export const DESCRIPTIONS = {
   qa: '验收与证据：verify / evidence / review / snapshot / compare。何时用：要判定「按图纸建对了没有」而不只是「体积像不像」。'
     + '前置：designId 已绑定文档；档位验收需要先 deliver 过一次（design.json 里才有期望值）。'
     + '返回：verify 六档 file/geometry/dimensions/positions/topology/assembly 的 expected/actual/status；evidence=图纸证据校验；'
-    + 'snapshot=带指纹的版本快照。下一步：有 failed 项先改设计；全 ok 再 deliver。'
-    + '坑：截图不是读数；unmeasured ≠ 通过；assembly 档含干涉，零件记 skipped；桥接器未回 interference 时那行是 unmeasured。',
+    + 'snapshot=带指纹的版本快照；review=回放 live.json 里这一版的交付审批/verify/关系审计/图（只回放，不发起新审查）。'
+    + '下一步：有 failed 项先改设计；全 ok 再 deliver。'
+    + '坑：截图不是读数；unmeasured ≠ 通过；assembly 档含原生干涉读数（volume>0 才算干涉，available=false 时记 unmeasured）；'
+    + 'verify 与关系审计在交付门里是提示不阻断，门禁只硬拦「缺 designId / 当前 revision 没有图」。',
   assembly: '装配体操作：插入组件、配合（含齿轮 gear）、锁定、组件旋转/平移、驱动。前置：装配文档已建（assemble 或 workspace open），'
     + '零件已存盘（build 只在内存里）。参数：长度 mm；componentRotate 的 frame="global"（默认，装配坐标轴）或 "local"（零件自身坐标轴），'
     + 'x/y/z 是装配坐标旋转点（不传则绕组件包围盒中心；当前桥接器只在显式传 x/y/z 时才按显式点转）；componentTranslate 的 dx/dy/dz 恒为装配坐标。'
@@ -68,7 +70,9 @@ export const DESCRIPTIONS = {
     + '坑：没有视图 = 空白页；section 不是真剖视。',
   advanced_api: '底层 API 出口：invoke / object / kinds / batch；仅在封装动作不足时使用。前置：知道接口名与成员名（kinds 查）。'
     + '返回：调用结果或句柄。下一步：object 用句柄继续读。坑：签名靠猜会失败；长度单位默认 m（传 units:"mm" 才换算）；'
-    + 'target 写错对象类型时回包会给 tryTarget 指路（列出该对象上真实可用的目标名），照它改，别换着 target 猜。',
+    + 'target 写错对象类型时回包会给 tryTarget 指路（列出该对象上真实可用的目标名），照它改，别换着 target 猜。'
+    + 'save/export 只能走 deliver：invoke/object(call)/batch 里的 SaveAs*、save、export 未审批会被 GATE_BYPASS_REFUSED；'
+    + '确实要救场用 force:"manual" 并写 reason（记进 review/bypass.jsonl）。',
   workspace: '项目、环境与开工体检：preflight 一次拿全（活动文档/绑定/实例/能力/上次验证与交付）+ nextActions；'
     + 'brief 看目录/最近设计；projects/project/history/resume 续接；read/open/search 读文件与开文档；lesson 记经验。'
     + '前置：无（preflight 只读）。返回：结构化事实 + nextActions。下一步：按 nextActions 走，不要例行 status/instances。'
@@ -80,14 +84,16 @@ export const DESCRIPTIONS = {
     + '返回：png 路径、视图、像素尺寸、bytes、document（拍的是哪份）。下一步：deliver 前把 iso/front/top 三张都取到。'
     + '坑：截图不是读数；bytes>0 只证明写了文件，**没有空白图检测**；views 里写 section/剖视会回 SECTION_UNSUPPORTED，'
     + '要剖切用 analysis action="section"（对导出 STEP 做几何剖切）。',
-  deliver: '交付门禁：保存或导出指定 designId 的文件，并回读实际落盘结果。何时用：验证通过之后。'
-    + '前置：inspect action="verify" 通过（门禁会拦）；文档按 designId 绑定（deliver 自己定位，不依赖当前活动文档）。'
+  deliver: '交付门禁（只有 deliver 能写文件）：保存或导出指定 designId 的文件，并回读实际落盘结果。何时用：证据齐了之后。'
+    + '前置：designId 显式给出、当前 revision 至少有一张 capture/compare 图（门禁会硬拦）；'
+    + 'qa action="verify" 与关系审计是提示不阻断（failed/incomplete 会在告警里点名）；文档按 designId 绑定（deliver 自己定位，不依赖当前活动文档）。'
     + '返回：delivery{saved/verified/bytes/designId/source(active|reopened|rebuilt)/elapsedMs}、path/mtime/volume/bodies 与自检结果；'
     + 'sldprt 还会落 design.json+manifest.json，并在保存后关掉重开读实体数。'
     + '下一步：verify tiers 复测一次。坑：saved=true 但 verified=false 说明文件写了而重开回读没过，不算交付；'
     + '导出 step/pdf 不改变文档存盘状态；bytes=0 或自检失败 = 没交付。',
   job: '提交并管理异步 SW bridge 作业：状态、结果、取消、回收、实例/文档生命周期。何时用：长任务或要 ensure 实例。'
-    + '返回：job id 与阶段结果。下一步：job status/result。坑：作业有自己的实例绑定，别混设计。',
+    + '返回：job id 与阶段结果。下一步：job status/result。坑：作业有自己的实例绑定，别混设计；'
+    + 'submit op=save/export 绕过 deliver 会被 GATE_BYPASS_REFUSED，只有同一版已 deliver 审批才放行（force:"manual" 留痕逃生）。',
   task: '按依赖 DAG 执行一组 bridge 操作；validate 只检查依赖，run 才执行。何时用：多步必须同文档同顺序。'
     + '返回：每步结果。坑：某步失败后续步骤的依赖会缺；不是事务回滚。',
   select: '按持久引用、名称或屏幕射线选择 SW 对象，并回读实际选择结果。前置：对象在当前文档里（persistentId 由 inspect faces/edges 取得）。'
@@ -97,7 +103,7 @@ export const DESCRIPTIONS = {
     + '返回：几何读数（体积/面积/包围盒）、section 轮廓、hlr 线框、diff 差异。下一步：把读数写进验收。'
     + '坑：只吃磁盘文件；section 的剖面是 STEP 几何剖切，不是 SW 工程图剖视图。',
   calculate: '运行机械设计计算器，返回公式、代入过程、约束检查与适用假设。何时用：齿轮/轴/轴承等选型核算。'
-    + '前置：calculate 是按需组，先 catalog action="activate" capability="calculate"（或 catalog action="focus"）再调。'
+    + '前置：calculate 是按需组，先 catalog action="activate" capability="calculate" 再调。'
     + '返回：结果 + 中间量与假设；checks 有未通过项时 status="failed"。'
     + '坑：假设不满足时结果是参考值，不是合格判据；不激活就调 = MCP 未知工具。',
   datum: '命名基准几何：创建/读取/删除基准点、基准轴、基准面、坐标系，名字与全局位姿写进 design.json；'
@@ -138,7 +144,7 @@ export const CAPABILITY_BRIEFS = {
     requires: ['designId 已绑定文档', '档位验收要先 deliver 过一次（design.json 里才有期望值）'],
     firstStep: 'qa action="verify" tiers=["file","geometry","dimensions","positions","topology"]（装配再加 "assembly"）',
     next: ['有 failed 先改设计再重跑', '全 ok 再 deliver', '需要证据/快照时 evidence/snapshot'],
-    pitfalls: ['截图不是读数', 'unmeasured ≠ 通过', '装配档的干涉依赖桥接器 interference；未实现时记 unmeasured',
+    pitfalls: ['截图不是读数', 'unmeasured ≠ 通过', '装配档干涉由桥接器 InterferenceDetectionManager 实测（available=false 时记 unmeasured，不等于 0 干涉）',
       'build 后 constraints dimensionAction="list" 为 0 条 = 定义漏了尺寸，先报缺口；改参数只用 model action="edit"'],
     budget: 'verify 1–2 轮；抽查 ≤3 条；截图 ≤4 张',
     exit: '六档没有 fail；unmeasured 有解释；证据路径真实存在',

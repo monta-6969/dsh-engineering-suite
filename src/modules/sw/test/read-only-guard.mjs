@@ -1,20 +1,27 @@
-// 只读通道的写子动作守卫（离线验收：不需要 SOLIDWORKS，也不起桥接器 / broker）。
+// 只读通道的写子动作守卫（2.0.0 拆分工具面后的离线验收：不需要 SOLIDWORKS，也不起 broker）。
 //
-// 背景（独立审计 S1）：SW_MCP_TOOLS 白名单只按**工具名**裁剪，而 inspect 一个工具
-// 里同时带着读与写两类子动作 —— relationAction 的 add/remove/edit/apply/clear、
-// dimensionAction 的 add/edit/remove 原样转给桥接器的写路径。于是 sw-review 的
-// 「只读」MCP（mcp__sw-ro__inspect）实际能改用户文档，与 cordis.patch.yml /
-// review-gate.js 的只读承诺冲突。
+// 背景（独立审计 S1）：SW_MCP_TOOLS 白名单只按**工具名**裁剪。1.x 的 inspect 一个工具
+// 里同时带着读与写子动作 —— relationAction 的 add/remove/edit/apply/clear、
+// dimensionAction 的 add/edit/remove 原样转给桥接器的写路径。于是「只读」MCP
+// （mcp__sw-ro__inspect）实际能改用户文档。
+//
+// 2.0.0 把 constraints（relations/dimensions）从 inspect 拆成独立工具后，风险面变成：
+//   · 只给 SW_MCP_TOOLS=inspect 时，inspect 组本身只有六个只读 action（不再有
+//     relations/dimensions/verify/review），写路径根本不在 schema 里；
+//   · 显式把 constraints 加进白名单（只读审查要读关系时）时，写子动作仍必须在进入
+//     handler/桥接器之前以 READ_ONLY_TOOLSET 拒；readOnlyWriteAttempt 按原工具名
+//     （inspect + constraints）判，而不是只认 inspect。
 //
 // 怎么证明「在进入桥接器之前」就拒了：把桥接器 exe 钉在一个**不存在**的路径
-// （SW_MCP_CONFIG 的 bridgeExe）。守卫若没生效，调用会走到 startBridge 并以
-// BRIDGE_MISSING 报错；守卫生效则报 READ_ONLY_TOOLSET。所以
-// 「错误码是 READ_ONLY_TOOLSET 而不是 BRIDGE_MISSING」本身就是「没碰桥接器」的证据，
-// 同时这个测试也绝不可能碰到正在跑的 SOLIDWORKS。
+// （SW_MCP_CONFIG 的 bridgeExe）。守卫生效则报 READ_ONLY_TOOLSET；没生效走到
+// startBridge 会报 BRIDGE_MISSING。所以「错误码是 READ_ONLY_TOOLSET 而不是
+// BRIDGE_MISSING」本身就是「没碰桥接器」的证据；同时这个测试绝不可能碰到正在
+// 运行的 SOLIDWORKS。
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openSession } from './lib/mcp.mjs'
+import { TOOL_SPLITS } from '../server/tool-face.mjs'
 
 let passed = 0
 const failures = []
@@ -42,7 +49,6 @@ const baseEnv = {
   SW_MCP_BROKER: '0',
 }
 delete baseEnv.SW_MCP_TOOLS
-const readOnlyEnv = { ...baseEnv, SW_MCP_TOOLS: 'inspect' }
 
 const codeOf = (result) => result?.extra?.error?.code ?? null
 const toolsOf = async (session) => {
@@ -50,37 +56,99 @@ const toolsOf = async (session) => {
   return Array.isArray(listed?.tools) ? listed.tools : []
 }
 const toolNames = async (session) => (await toolsOf(session)).map((tool) => tool.name).sort()
+const actionEnum = (tool) => tool?.inputSchema?.properties?.action?.enum ?? null
 
-// 桥接器钉死：任何真的走到桥接器启动的调用都只会得到 BRIDGE_MISSING。
+// 真实分组名 / action 从 TOOL_SPLITS 派生，不手写老名字。
+const inspectGroupActions = TOOL_SPLITS.inspect.find((group) => group.name === 'inspect')?.actions ?? []
+const constraintsGroupActions = TOOL_SPLITS.inspect.find((group) => group.name === 'constraints')?.actions ?? []
 const BRIDGE_PINNED = 'BRIDGE_MISSING'
 
 try {
-  // ─────────────────────────────────────────────── 1. 只读实例：工具面只剩 inspect
-  const ro = openSession({ env: readOnlyEnv })
+  // ────────────────────────────────────────── 1. SW_MCP_TOOLS=inspect：只有只读 inspect
+  const ro = openSession({ env: { ...baseEnv, SW_MCP_TOOLS: 'inspect' } })
   await ro.start()
   try {
     const names = await toolNames(ro)
-    check('SW_MCP_TOOLS=inspect：tools/list 只有 inspect',
-      names.length === 1 && names[0] === 'inspect', names)
+    check('SW_MCP_TOOLS=inspect：tools/list 只有 inspect', names.length === 1 && names[0] === 'inspect', names)
 
-    // schema/描述里要写清楚只读实例的界限，否则模型会一直试写子动作。枚举不收窄：
-    // 同一个 inspect 在默认实例里仍然有全部子动作。
     const inspectTool = (await toolsOf(ro)).find((tool) => tool.name === 'inspect')
-    const properties = inspectTool?.inputSchema?.properties ?? {}
-    check('只读实例：relationAction / dimensionAction 的描述里注明 READ_ONLY_TOOLSET，且枚举不收窄',
-      /READ_ONLY_TOOLSET/.test(properties.relationAction?.description ?? '')
-      && /READ_ONLY_TOOLSET/.test(properties.dimensionAction?.description ?? '')
-      && JSON.stringify(properties.relationAction?.enum ?? [])
-        === JSON.stringify(['list', 'add', 'remove', 'edit', 'infer', 'apply', 'clear'])
-      && JSON.stringify(properties.dimensionAction?.enum ?? [])
-        === JSON.stringify(['list', 'add', 'edit', 'remove']),
-      {
-        relationAction: properties.relationAction?.description,
-        dimensionAction: properties.dimensionAction?.description,
-      })
+    check('只读实例 inspect 的 action 枚举 = 真实 inspect 组的只读 action（从 TOOL_SPLITS 派生）',
+      JSON.stringify(actionEnum(inspectTool)) === JSON.stringify(inspectGroupActions),
+      { got: actionEnum(inspectTool), expected: inspectGroupActions })
+    const props = inspectTool?.inputSchema?.properties ?? {}
+    check('只读 inspect 的展示 schema 不再列已迁走的 relations/dimensions/verify/review',
+      props.relationAction === undefined && props.dimensionAction === undefined
+        && !(actionEnum(inspectTool) ?? []).some((a) => ['relations', 'dimensions', 'verify', 'review'].includes(a)),
+      actionEnum(inspectTool))
 
-    // ─────────────────────────────────────────── 2. 写子动作：进入桥接器之前就被拒
-    const cases = [
+    // 旧 1.x 的写子动作经 inspect 调：现在连 handler 都到不了（schema 直接拒），不碰桥接器。
+    for (const [label, args] of [
+      ['relations add', { action: 'relations', relationAction: 'add', relations: [{ type: 'coincident', refs: ['l1:end', 'l2:start'] }] }],
+      ['dimensions edit', { action: 'dimensions', dimensionAction: 'edit', dimensions: [{ index: 1, valueMm: 41 }] }],
+      ['verify', { action: 'verify', expect: {} }],
+    ]) {
+      const result = await ro.tool('inspect', { ...args, designId: 'guard-fixture' })
+      check(`只读实例：inspect ${label} 被 schema 拒（旧写路径已不在 inspect 组，没碰桥接器）`,
+        result?.status === 'error' && /Invalid option|Invalid arguments/.test(String(result?.summary ?? '')),
+        { status: result?.status, summary: String(result?.summary ?? '').slice(0, 100) })
+      check(`只读实例：inspect ${label} 的拒绝不是桥接器错误`, codeOf(result) !== BRIDGE_PINNED, codeOf(result))
+    }
+
+    // 只读 action 照常放行到桥接器（桥接器被钉死 → BRIDGE_MISSING）。
+    for (const [what, args] of [['model', { action: 'model' }], ['bodies', { action: 'bodies' }], ['measure holes', { action: 'measure', measure: { kind: 'holes' } }]]) {
+      const result = await ro.tool('inspect', { ...args, designId: 'guard-fixture' })
+      check(`只读实例：inspect ${what} 不被守卫拦截（能走到桥接器）`, codeOf(result) === BRIDGE_PINNED, codeOf(result))
+    }
+
+    // SW_MCP_TOOLS=inspect 时 catalog 本身也不在工具面：按需组无法靠激活绕过白名单。
+    for (const capability of ['qa', 'constraints', 'assembly']) {
+      const activated = await ro.tool('catalog', { action: 'activate', capability })
+      check(`只读实例（仅 inspect）：catalog 不可用，无法 activate ${capability} 绕过白名单`,
+        activated?.status === 'error' && /catalog not found/i.test(String(activated?.summary ?? '')),
+        { status: activated?.status, summary: String(activated?.summary ?? '').slice(0, 80) })
+    }
+  } finally {
+    ro.close()
+  }
+
+  // 若把 catalog 也放进白名单（有人想「只看不写」地用它查能力），activateCapability
+  // 自己还要按白名单拒掉不在名单里的按需组 —— 不能靠激活长出写工具。
+  const roCatalog = openSession({ env: { ...baseEnv, SW_MCP_TOOLS: 'inspect,catalog' } })
+  await roCatalog.start()
+  try {
+    for (const capability of ['qa', 'assembly']) {
+      const activated = await roCatalog.tool('catalog', { action: 'activate', capability })
+      check(`只读实例（inspect,catalog）：catalog.activate ${capability} 被 READ_ONLY_TOOLSET 拒`,
+        codeOf(activated) === 'READ_ONLY_TOOLSET', { code: codeOf(activated), summary: String(activated?.summary ?? '').slice(0, 120) })
+    }
+    // constraints 是核心组：activate 回 ALREADY_CORE（「启动即注册」），但它被白名单
+    // 裁掉了，并不在工具面里 —— 不能靠这一句就以为能调它。
+    const activateConstraints = await roCatalog.tool('catalog', { action: 'activate', capability: 'constraints' })
+    check('只读实例（inspect,catalog）：constraints 不在白名单 → 虽回 ALREADY_CORE 但未注册',
+      codeOf(activateConstraints) === 'ALREADY_CORE' && !(await toolNames(roCatalog)).includes('constraints'),
+      { code: codeOf(activateConstraints), names: await toolNames(roCatalog) })
+    const namesAfter = await toolNames(roCatalog)
+    check('只读实例（inspect,catalog）：被拒后工具面仍只有 catalog + inspect',
+      namesAfter.length === 2 && namesAfter.includes('inspect') && namesAfter.includes('catalog'), namesAfter)
+  } finally {
+    roCatalog.close()
+  }
+
+  // ────────────────────────────────────────── 2. SW_MCP_TOOLS=inspect,constraints：读关系/尺寸，写子动作仍拒
+  const rc = openSession({ env: { ...baseEnv, SW_MCP_TOOLS: 'inspect,constraints' } })
+  await rc.start()
+  try {
+    const names = await toolNames(rc)
+    check('SW_MCP_TOOLS=inspect,constraints：工具面是 inspect + constraints',
+      names.length === 2 && names.includes('inspect') && names.includes('constraints'), names)
+
+    const constraintsTool = (await toolsOf(rc)).find((tool) => tool.name === 'constraints')
+    check('constraints 的 action 枚举 = 真实 constraints 组（relations / dimensions，从 TOOL_SPLITS 派生）',
+      JSON.stringify(actionEnum(constraintsTool)) === JSON.stringify(constraintsGroupActions),
+      { got: actionEnum(constraintsTool), expected: constraintsGroupActions })
+
+    // 2.0.0 的写子动作在 constraints 工具下：守卫按原工具名判，进桥接器之前拒。
+    const writeCases = [
       { name: 'relations add', args: { action: 'relations', relationAction: 'add', relations: [{ type: 'coincident', refs: ['l1:end', 'l2:start'] }] }, field: 'relationAction' },
       { name: 'relations remove', args: { action: 'relations', relationAction: 'remove', relationIds: [1] }, field: 'relationAction' },
       { name: 'relations edit', args: { action: 'relations', relationAction: 'edit', relationIds: [1] }, field: 'relationAction' },
@@ -91,11 +159,11 @@ try {
       { name: 'dimensions edit', args: { action: 'dimensions', dimensionAction: 'edit', dimensions: [{ index: 1, valueMm: 41 }] }, field: 'dimensionAction' },
       { name: 'dimensions remove', args: { action: 'dimensions', dimensionAction: 'remove', dimensions: [{ index: 1 }] }, field: 'dimensionAction' },
     ]
-    for (const item of cases) {
-      const result = await ro.tool('inspect', { ...item.args, designId: 'guard-fixture' })
+    for (const item of writeCases) {
+      const result = await rc.tool('constraints', { ...item.args, designId: 'guard-fixture' })
       const code = codeOf(result)
       const detail = result?.extra?.error?.detail ?? {}
-      check(`只读实例：inspect ${item.name} 被 READ_ONLY_TOOLSET 拒（没碰桥接器）`,
+      check(`只读实例：constraints ${item.name} 被 READ_ONLY_TOOLSET 拒（没碰桥接器）`,
         result?.status === 'failed'
         && code === 'READ_ONLY_TOOLSET'
         && detail.field === item.field
@@ -103,53 +171,42 @@ try {
         { status: result?.status, code, detail })
     }
 
-    // 「没碰桥接器」的另一半证据：桥接器被钉死时，写调用没有报 BRIDGE_MISSING。
-    const add = await ro.tool('inspect', { action: 'relations', relationAction: 'add', designId: 'guard-fixture' })
-    check('只读实例：写子动作没有落到桥接器（错误码不是 BRIDGE_MISSING）',
+    // 「没碰桥接器」的另一半证据：写调用没有报被钉死的 BRIDGE_MISSING。
+    const add = await rc.tool('constraints', { action: 'relations', relationAction: 'add', designId: 'guard-fixture' })
+    check('只读实例：constraints 写子动作没有落到桥接器（错误码不是 BRIDGE_MISSING）',
       codeOf(add) !== BRIDGE_PINNED, codeOf(add))
 
-    // ─────────────────────────────────────────── 3. 读子动作照样放行到桥接器
+    // 读子动作照样放行到桥接器（BRIDGE_MISSING 说明过了守卫）。
     for (const [what, args] of [
       ['relations list', { action: 'relations', relationAction: 'list' }],
       ['relations 默认（不写 relationAction）', { action: 'relations' }],
       ['relations infer（只推断不写入）', { action: 'relations', relationAction: 'infer' }],
       ['dimensions list', { action: 'dimensions', dimensionAction: 'list' }],
-      ['model（纯读）', { action: 'model' }],
     ]) {
-      const result = await ro.tool('inspect', { ...args, designId: 'guard-fixture' })
-      check(`只读实例：inspect ${what} 不被只读守卫拦截（能走到桥接器）`,
-        codeOf(result) === BRIDGE_PINNED, codeOf(result))
+      const result = await rc.tool('constraints', { ...args, designId: 'guard-fixture' })
+      check(`只读实例：constraints ${what} 不被只读守卫拦截（能走到桥接器）`, codeOf(result) === BRIDGE_PINNED, codeOf(result))
     }
   } finally {
-    ro.close()
+    rc.close()
   }
 
-  // ─────────────────────────────────────────────── 4. 默认实例（无白名单）：行为不变
+  // ────────────────────────────────────────── 3. 默认实例（无白名单）：行为不变，写调用照旧放行到桥接器
   const full = openSession({ env: baseEnv })
   await full.start()
   try {
     const names = await toolNames(full)
-    check('不带白名单：inspect 仍然注册，工具面不止一个（默认行为不变）',
-      names.includes('inspect') && names.length > 1, names.slice(0, 6))
+    check('不带白名单：核心工具都在（inspect / constraints / model 等）',
+      names.includes('inspect') && names.includes('constraints') && names.includes('model') && names.length > 3, names)
 
-    for (const [what, args, field] of [
-      ['relations relationAction=add', { action: 'relations', relationAction: 'add', relations: [{ type: 'coincident', refs: ['l1:end', 'l2:start'] }] }, 'relationAction'],
-      ['relations apply=true', { action: 'relations', apply: true }, 'apply'],
-      ['dimensions dimensionAction=add', { action: 'dimensions', dimensionAction: 'add', dimensions: [{ kind: 'distance', refs: ['seg:1'], valueMm: 40 }] }, 'dimensionAction'],
+    for (const [what, args] of [
+      ['relations relationAction=add', { action: 'relations', relationAction: 'add', relations: [{ type: 'coincident', refs: ['l1:end', 'l2:start'] }] }],
+      ['relations apply=true', { action: 'relations', apply: true }],
+      ['dimensions dimensionAction=add', { action: 'dimensions', dimensionAction: 'add', dimensions: [{ kind: 'distance', refs: ['seg:1'], valueMm: 40 }] }],
     ]) {
-      const result = await full.tool('inspect', { ...args, designId: 'guard-fixture' })
-      check(`不带白名单：inspect ${what} 不被只读守卫拦截（没有 READ_ONLY 类错误）`,
-        codeOf(result) !== 'READ_ONLY_TOOLSET', { code: codeOf(result), field })
+      const result = await full.tool('constraints', { ...args, designId: 'guard-fixture' })
+      check(`不带白名单：constraints ${what} 不被只读守卫拦截（没有 READ_ONLY 类错误）`,
+        codeOf(result) !== 'READ_ONLY_TOOLSET' && codeOf(result) === BRIDGE_PINNED, { code: codeOf(result) })
     }
-    // 默认实例真的会往桥接器走：桥接器被钉死，所以这里必须报 BRIDGE_MISSING。
-    const write = await full.tool('inspect', {
-      action: 'relations',
-      relationAction: 'add',
-      relations: [{ type: 'coincident', refs: ['l1:end', 'l2:start'] }],
-      designId: 'guard-fixture',
-    })
-    check('不带白名单：写调用确实走到了桥接器启动（BRIDGE_MISSING，说明守卫没拦）',
-      codeOf(write) === BRIDGE_PINNED, codeOf(write))
   } finally {
     full.close()
   }

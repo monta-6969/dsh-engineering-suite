@@ -12,7 +12,10 @@
  */
 export function unknownGlobalTools(error) {
   const message = error instanceof Error ? error.message : String(error)
-  if (!message.includes('names unknown global tool')) return []
+  // DSH 0.3.0-rc.4 的文案是 `names unknown inherited tool(s) ...`；更早的宿主/
+  // 兼容实现用 `names unknown global tool ...`。两种都要认，否则新宿主上一旦
+  // 有未知名字就永远收窄不了工具面。
+  if (!/names unknown (?:global|inherited) tools?\b/.test(message)) return []
   return [...message.split(';')[0].matchAll(/"([^"]+)"/g)].map((match) => match[1])
 }
 
@@ -113,7 +116,21 @@ export function createToolRestrictor(ctx, options = {}) {
               }
               return
             }
-            deny = deny.filter((tool) => !unknown.includes(tool))
+            const narrowed = deny.filter((tool) => !unknown.includes(tool))
+            // C8：如果这次过滤一个名字都没去掉（错误点名的是不在 deny 里的工具，
+            // 或反复点名上一轮已经剔除的名字），再重试只会拿到同一条错误 ——
+            // 旧代码在这里无限 while 循环直到 OOM。没有进展就记一次失败并退出，
+            // 保留调用方原来的工具面（本函数从不先 dispose 旧的 activeDisposer）。
+            if (narrowed.length === deny.length) {
+              if (!reportedFailure) {
+                reportedFailure = true
+                ctx.logger?.error?.(
+                  `${tag}: tools.restrict 报的未知工具不在当前 deny 里（${unknown.join(', ')}），重试不会有进展，已放弃本次工具面收敛`,
+                )
+              }
+              return
+            }
+            deny = narrowed
           }
         }
         return

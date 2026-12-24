@@ -49,6 +49,8 @@ namespace EplanMcpHost
 
             bool dryRun = args["dryRun"].AsBool(false);
             result.Set("dryRun", dryRun);
+            // C-12：写保护只在真正写入之前（dryRun 不落盘，放行）。
+            if (!dryRun) Context.RequireWritable(page.Project);
             if (dryRun)
             {
                 result.Set("moved", false);
@@ -77,6 +79,8 @@ namespace EplanMcpHost
 
             bool dryRun = args["dryRun"].AsBool(false);
             result.Set("dryRun", dryRun);
+            // C-12：写保护只在真正写入之前（dryRun 不落盘，放行）。
+            if (!dryRun) Context.RequireWritable(page.Project);
             if (dryRun)
             {
                 result.Set("renamed", false);
@@ -105,6 +109,8 @@ namespace EplanMcpHost
 
             bool dryRun = args["dryRun"].AsBool(false);
             result.Set("dryRun", dryRun);
+            // C-12：写保护只在真正写入之前（dryRun 不落盘，放行）。
+            if (!dryRun) Context.RequireWritable(page.Project);
             if (dryRun)
             {
                 result.Set("deleted", false);
@@ -161,12 +167,16 @@ namespace EplanMcpHost
         /// 而 delete/move 走的是 `Resolve`/`Match`，多个命中会报 OBJECT_AMBIGUOUS；
         /// 只有改名这条分支漏了这道检查。改名尤其不能猜：它是**覆盖写**，
         /// 悄悄改错一台就等于把两台的标识弄成一样的。
+        ///
+        /// 2026-12-18（C-17.2）：补上 index。语义和 Match() 完全一致 ——
+        /// page.AllPlacements 的 0 基下标；ObjectIdentifier/deviceTag 都拿不到时，
+        /// 模型还能用 page_inspect view="list" 的 rows[].i 指到对象。
         /// </summary>
         private static void ResolveFunction(JsonValue args, out Page page, out Function function)
         {
             JsonValue selector = args["selector"];
             if (selector == null || !selector.IsObject)
-                throw new HostException("BAD_ARGUMENT", "缺少 selector（给 deviceTag 或 objectId）。");
+                throw new HostException("BAD_ARGUMENT", "缺少 selector（给 objectId / deviceTag / index 之一）。");
 
             page = Context.FindPage(
                 selector["page"].AsString(args["page"].AsString(null)),
@@ -174,28 +184,47 @@ namespace EplanMcpHost
 
             string objectId = selector["objectId"].AsString(null);
             string deviceTag = selector["deviceTag"].AsString(null);
+            int index = selector["index"].AsInt(-1);
 
             // objectId 是精确值，命中多个说明页上真有两个同 id 的对象——那不是歧义，
             // 是数据坏了，取第一个没有意义。只有按 deviceTag 的宽松比较才会一命中一大片。
             List<Function> matches = new List<Function>();
-            Function[] functions = page.Functions;
-            if (functions != null)
+            if (index >= 0)
             {
-                foreach (Function candidate in functions)
+                Placement[] allPlacements = page.AllPlacements;
+                if (allPlacements == null || index >= allPlacements.Length)
+                    throw new HostException("OBJECT_NOT_FOUND",
+                        "index " + index + " 越界：这一页只有 " +
+                        (allPlacements == null ? 0 : allPlacements.Length) + " 个放置对象。");
+                Placement picked = allPlacements[index];
+                Function indexedFunction = picked as Function;
+                if (indexedFunction == null)
+                    throw new HostException("OBJECT_NOT_FUNCTION",
+                        "index " + index + " 指向的是 " + picked.GetType().Name +
+                        "，不是 Function；relabel 只能改带设备标识的 Function，请改用 objectId / deviceTag。");
+                matches.Add(indexedFunction);
+            }
+            else
+            {
+                Function[] functions = page.Functions;
+                if (functions != null)
                 {
-                    if (!string.IsNullOrEmpty(objectId))
+                    foreach (Function candidate in functions)
                     {
-                        try
+                        if (!string.IsNullOrEmpty(objectId))
                         {
-                            if (string.Equals(candidate.ObjectIdentifier.ToString(), objectId, StringComparison.OrdinalIgnoreCase))
-                                matches.Add(candidate);
+                            try
+                            {
+                                if (string.Equals(candidate.ObjectIdentifier.ToString(), objectId, StringComparison.OrdinalIgnoreCase))
+                                    matches.Add(candidate);
+                            }
+                            catch { }
                         }
-                        catch { }
-                    }
-                    else if (!string.IsNullOrEmpty(deviceTag) &&
-                             TagMatches(candidate.Name, deviceTag))
-                    {
-                        matches.Add(candidate);
+                        else if (!string.IsNullOrEmpty(deviceTag) &&
+                                 TagMatches(candidate.Name, deviceTag))
+                        {
+                            matches.Add(candidate);
+                        }
                     }
                 }
             }

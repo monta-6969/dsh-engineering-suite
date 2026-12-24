@@ -1,6 +1,6 @@
 {
   "plugin": {
     "name": "工程自动化执行底座",
-    "description": "精简工程自动化执行底座：SOLIDWORKS 2026 建模/装配执行手（sw-native / sw-assembly）与共享工作流引擎，使用 dsh-coding-next-preset 的 T3 压缩策略；保留 FreeCAD 与 EPLAN 模块源码并默认停用。"
+    "description": "工程自动化执行底座：FreeCAD 概念草稿、SOLIDWORKS 2026 后台零件建模与装配预设、共享 spec.json 工作流引擎与 T3 压缩策略；另含工程派发模块（主控/组长/执行者，按个人 profile 启用）；EPLAN 模块保留源码但默认停用。"
   }
 }

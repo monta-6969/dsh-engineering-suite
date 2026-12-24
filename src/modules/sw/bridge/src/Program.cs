@@ -17,6 +17,29 @@ namespace SwMcp
         static int Main(string[] args)
         {
             ConfigureResolvers();
+            try
+            {
+                int? redirected = BackgroundDesktop.Enter(args);
+                if (redirected.HasValue) return redirected.Value;
+                if (args.Length > 0 && args[args.Length - 1] == "--desktop-child")
+                    Array.Resize(ref args, args.Length - 1);
+                if (args.Length == 2 && args[0] == "--start-background")
+                {
+                    Console.WriteLine("PID=" + BackgroundDesktop.Start(args[1]));
+                    return 0;
+                }
+                if (args.Length == 2 && args[0] == "--check-background")
+                {
+                    int target;
+                    return BackgroundDesktop.Enabled && int.TryParse(args[1], out target)
+                        && BackgroundDesktop.Owns(target) ? 0 : 3;
+                }
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("SW_BACKGROUND_UNAVAILABLE: " + error.Message);
+                return 3;
+            }
             // --no-attach：只读枚举模式。探针（brokerd probeBridge）用它，保证一次健康
             // 探测不可能连上任何 SOLIDWORKS 实例。必须能在 Main 里无 COM 地解析出来。
             SwHost.NoAttach = Array.IndexOf(args, "--no-attach") >= 0;

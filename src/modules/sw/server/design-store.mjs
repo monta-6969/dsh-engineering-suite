@@ -171,6 +171,7 @@ export function snapshotCad(cadPath, revision = 0) {
 
 export function restoreCad(snapshotPath, cadPath) {
   if (!snapshotPath || !cadPath || !existsSync(snapshotPath)) return false
+  mkdirSync(dirname(cadPath), { recursive: true })
   copyFileSync(snapshotPath, cadPath)
   return true
 }

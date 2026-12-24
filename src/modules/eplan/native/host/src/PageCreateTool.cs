@@ -38,6 +38,8 @@ namespace EplanMcpHost
 
             DocumentTypeManager.DocumentType docType = ParseDocumentType(typeName, name);
             Project project = Context.Resolve(args["project"].AsString(null));
+            // C-12：建页是写路径；dryRun 不落盘，放行。
+            if (!dryRun) Context.RequireWritable(project);
 
             // 已经存在就报错，不要悄悄覆盖；append=true 时接着用已有的页。
             bool append = args["append"].AsBool(false);
@@ -197,6 +199,11 @@ namespace EplanMcpHost
                     }
                     nodeArgs.Set("page", page.Name);
                     nodeArgs.Set("project", project.ProjectName);
+                    // C-13：新建页里的节点是这次 page_create 的子对象，整页由一条
+                    // delete_page 回退记录负责；子节点不再各自留 remove_object 记录，
+                    // 免得「先回退整页、再回退子记录」时重复去删或删到别的对象。
+                    // append=true（往已有页追加）时仍逐个记录，因为它们没有整页回退。
+                    if (created) nodeArgs.Set("__journal", JsonValue.NewBool(false));
                     if (nodeArgs["library"].AsString(null) == null)
                         nodeArgs.Set("library", "GB_symbol");
                     try
@@ -281,6 +288,9 @@ namespace EplanMcpHost
                 JsonValue undo = JsonValue.NewObject();
                 undo.Set("kind", "delete_page");
                 undo.Set("page", page.Name);
+                // C-13 同类加固：记下页的 ObjectIdentifier，回退时核对「同名页还是不是
+                // 当初创建的那一页」，避免手动删掉旧页又新建同名页后误删新页。
+                try { undo.Set("pageObjectId", page.ObjectIdentifier.ToString()); } catch { }
                 OpJournal.Append("page_create", page.Project.ProjectName, page.Name, undo, true, null);
             }
 
@@ -487,11 +497,14 @@ namespace EplanMcpHost
                 throw new HostException("BAD_ARGUMENT", "缺少页名（name）。");
 
             Page page = Context.FindPage(name, args["project"].AsString(null));
+            // C-12：删页是写路径（dryRun 只报方案，不拦）。
+            bool deleteDryRun = args["dryRun"].AsBool(false);
+            if (!deleteDryRun) Context.RequireWritable(page.Project);
             string projectName = page.Project.ProjectName;
             string pageName = page.Name;
             int functions = page.Functions == null ? 0 : page.Functions.Length;
 
-            if (args["dryRun"].AsBool(false))
+            if (deleteDryRun)
             {
                 JsonValue plan = JsonValue.NewObject();
                 plan.Set("page", pageName);

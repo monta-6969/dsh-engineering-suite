@@ -138,10 +138,15 @@ delete env.SW_MCP_BROKER_INSTANCE
 const session = openSession({ env })
 try {
   await session.start()
+  // 2.0.0：verify 从 inspect 拆到按需组 qa（inspect 只剩 model/faces/bodies/
+  // sketch/figure/measure 六个读动作）。旧测试仍调 inspect action=verify →
+  // zod 在 handler 之前拒绝，22 项全红。先激活 qa，再调 qa action=verify。
+  const activatedQa = await session.tool('catalog', { action: 'activate', capability: 'qa' })
+  check('激活 qa 分组（verify 从 inspect 拆出）', activatedQa.status === 'ok', activatedQa.summary)
 
   // ── 1. 非法核对键（R2 里的那批霰弹键）──────────────────────────────────
   // 期望值一项都没有合法键 → 语义仍是 not-run，但摘要必须给出白名单。
-  const illegal = await session.tool('inspect', {
+  const illegal = await session.tool('qa', {
     action: 'verify',
     designId: 'verify-hints',
     expect: { thickness: 15, boundingBox: [60, 40, 10], diameter: 40, length: 60, width: 40 },
@@ -168,7 +173,7 @@ try {
   // （zod schema 里 expect.holes 是 number；这一层在 handler 之前，回的是
   //   isError 的校验错误。这里钉住「它响亮地失败」，而不是被当成没写。）
   const rawArray = await session.call('tools/call', {
-    name: 'inspect',
+    name: 'qa',
     arguments: { action: 'verify', designId: 'verify-hints', expect: { holes: [{ diameter: 40 }], thickness: 15 } },
   })
   const arrayText = rawArray?.content?.find((c) => c.type === 'text')?.text ?? ''
@@ -177,7 +182,7 @@ try {
     /expect\.holes/.test(arrayText) && /expected number/i.test(arrayText), arrayText)
 
   // ── 3. 合法核对键：回包保持干净，不许出现白名单噪音 ────────────────────
-  const good = await session.tool('inspect', {
+  const good = await session.tool('qa', {
     action: 'verify',
     designId: 'verify-hints',
     expect: { holeCount: 2, holeDiameter: 5 },
@@ -190,7 +195,7 @@ try {
   check('合法键：摘要没有「未识别」噪音', !String(good.summary).includes('未识别'), good.summary)
 
   // ── 4. 有真失败项：原来 nextActions 是 undefined，现在必须指路 ──────────
-  const mixed = await session.tool('inspect', {
+  const mixed = await session.tool('qa', {
     action: 'verify',
     designId: 'verify-hints',
     expect: {
@@ -211,16 +216,23 @@ try {
     mixedNext.some((item) => item.includes('build') && item.includes('relations') && item.includes('verify')), mixedNext)
 
   // ── 5. 顶层把 expect 写成 expectations：指路指向 expect schema ──────────
-  const typo = await session.tool('inspect', {
+  const typo = await session.tool('qa', {
     action: 'verify',
     designId: 'verify-hints',
     expectations: [{ measure: 'holes', expect: 2 }],
   })
   const typoNext = typo.nextActions ?? []
   check('顶层错键：错误码仍是 UNKNOWN_PARAM', typo.extra?.error?.code === 'UNKNOWN_PARAM', typo.extra?.error)
-  check('顶层错键：指路指向 expect 的可用键与 checks[]',
-    typoNext.some((item) => item.includes('可用键')) && typoNext.some((item) => item.includes('expect.checks')),
-    typoNext)
+  // 2.0.0 顶层未知键统一由 UNKNOWN_PARAM 的通用 nextActions 指回工具 schema；
+  // 专属指路落在 error.detail（allowed/suggestions）与 message 的
+  // 「expectations → expect」。旧断言要求 nextActions 里出现「可用键」/expect.checks
+  // 是 1.x 的定制文案 → 对齐 2.0 的结构化 detail，同时保留「必须指向 expect」的意图。
+  const typoDetail = typo.extra?.error?.detail ?? {}
+  check('顶层错键：结构化 detail 指出 expectations → expect，allowed 含 expect',
+    Array.isArray(typoDetail.allowed) && typoDetail.allowed.includes('expect')
+      && (typoDetail.suggestions ?? []).some((item) => item.key === 'expectations' && item.nearest === 'expect')
+      && String(typo.summary).includes('expectations → expect'),
+    { allowed: typoDetail.allowed, suggestions: typoDetail.suggestions, summary: typo.summary })
   check('顶层错键：不再把模型送去 workspace action=project（跨域误导）',
     !typoNext.join(' ').includes('workspace'), typoNext)
   check('顶层错键：同义词指路 expectations → expect',
@@ -230,7 +242,7 @@ try {
   // 缺口：提示只读 result.available.diameters，而 kind="holes" 把直径放在
   // breakdown.diameters（Measure.cs:456）、kind="cylinders" 只在记录里
   // （Measure.cs:462-477）。于是「孔量不到」时那句提示是空的，模型无从下手。
-  const holesHint = await session.tool('inspect', {
+  const holesHint = await session.tool('qa', {
     action: 'verify',
     designId: 'verify-hints',
     expect: { checks: [{ name: '孔径', measure: 'holes', pick: 'diameter', expect: 5, tol: 0 }] },
@@ -243,7 +255,7 @@ try {
       && holesCheck.available === null,
     { status: holesHint.status, reason: holesCheck.reason, note: holesCheck.note, available: holesCheck.available })
 
-  const cylindersHint = await session.tool('inspect', {
+  const cylindersHint = await session.tool('qa', {
     action: 'verify',
     designId: 'verify-hints',
     expect: { checks: [{ name: '轴径', measure: 'cylinders', pick: 'diameter', expect: 11.1, tol: 0 }] },
@@ -254,7 +266,7 @@ try {
       && String(cylindersCheck.note).includes('5.7, 11.1'),
     { reason: cylindersCheck.reason, note: cylindersCheck.note })
 
-  const emptyHint = await session.tool('inspect', {
+  const emptyHint = await session.tool('qa', {
     action: 'verify',
     designId: 'verify-hints',
     expect: { checks: [{ name: '任意面', measure: 'planes', pick: 'diameter', expect: 1, tol: 0 }] },

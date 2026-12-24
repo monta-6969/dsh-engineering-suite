@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using SolidWorks.Interop.sldworks;
@@ -541,10 +541,13 @@ namespace SwMcp
         {
             if (string.IsNullOrEmpty(path)) return false;
             path = Path.GetFullPath(path);
-            string dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            OutputFiles.EnsureParent(path);
             int errors = 0, warnings = 0;
-            return doc.Extension.SaveAs3(path, 0, 1, null, null, ref errors, ref warnings);
+            bool saved = doc.Extension.SaveAs3(path, 0, 1, null, null, ref errors, ref warnings);
+            if (!saved || !File.Exists(path) || new FileInfo(path).Length == 0)
+                throw new BridgeError("DRAWING_SAVE_FAILED", "Drawing SaveAs3 failed: " + path,
+                    Json.Dict("path", path, "saveAsReturned", saved, "errors", errors, "warnings", warnings));
+            return true;
         }
 
         static List<object> SheetNames(IDrawingDoc drawing)

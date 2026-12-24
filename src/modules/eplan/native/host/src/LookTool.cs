@@ -60,7 +60,12 @@ namespace EplanMcpHost
                     outDir = Path.Combine(Path.GetTempPath(), "eplan-mcp", "look");
                 if (!Directory.Exists(outDir)) Directory.CreateDirectory(outDir);
 
-                string file = outDir;
+                // S-2：每次渲染用**独占**子目录，别页/别的会话的旧图不会混进来。
+                // 兜底扫描（NewestPng）也只扫这个新目录；EPLAN 返回的路径不在其中就不采信。
+                string renderDir = RenderOutput.NewRenderDir(outDir);
+                Directory.CreateDirectory(renderDir);
+
+                string file = renderDir;
                 // 注意：GraphicPageEx 的第二个参数是**输出目录**，不是文件名。
                 // 传 "...\x.png" 时 EPLAN 会把 "...\x.png" 当成目录建出来，
                 // 再把 <页名>.png 放进去（实测结果：...2400.png\=MCP_4.png）。
@@ -87,15 +92,16 @@ namespace EplanMcpHost
                 }
                 watch.Stop();
 
-                string actual = FirstExisting(produced, file);
+                // 只采信「存在且位于本次独占渲染目录内」的返回值。
+                string actual = RenderOutput.FirstOwnedExisting(produced, renderDir);
                 if (actual == null)
                 {
-                    // 有的版本不返回路径也不按建议名写，扫一下目录里最新的 png。
-                    actual = NewestPng(outDir, watch);
+                    // 有的版本不返回路径也不按建议名写：只在这个**本次新建的**目录里找 png。
+                    actual = RenderOutput.NewestPng(renderDir);
                 }
                 if (actual == null)
                     throw new HostException("RENDER_EMPTY",
-                        "EPLAN 报告渲染成功，但没有生成文件。建议路径：" + file +
+                        "EPLAN 报告渲染成功，但没有在本次渲染目录里生成文件。渲染目录：" + renderDir +
                         "；返回值：" + (produced == null ? "(null)" : produced));
 
                 // 导出永远是 EPLAN 的打印配色（白底/蓝符号），用户屏幕是深色方案，按像素换色。
@@ -213,35 +219,6 @@ namespace EplanMcpHost
             summary.Set("count", total);
             summary.Set("samples", samples);
             return summary;
-        }
-
-        /// <summary>优先用 EPLAN 返回的路径，其次用建议路径。</summary>
-        private static string FirstExisting(string produced, string suggested)
-        {
-            if (!string.IsNullOrEmpty(produced) && File.Exists(produced)) return produced;
-            if (!string.IsNullOrEmpty(suggested) && File.Exists(suggested)) return suggested;
-            return null;
-        }
-
-        /// <summary>兜底：找渲染开始之后新出现的 png。</summary>
-        private static string NewestPng(string dir, Stopwatch watch)
-        {
-            try
-            {
-                DateTime edge = DateTime.Now.AddSeconds(-Math.Max(5, watch.Elapsed.TotalSeconds + 5));
-                string best = null;
-                DateTime bestTime = DateTime.MinValue;
-                foreach (string candidate in Directory.GetFiles(dir, "*.png"))
-                {
-                    DateTime time = File.GetLastWriteTime(candidate);
-                    if (time < edge) continue;
-                    if (time <= bestTime) continue;
-                    bestTime = time;
-                    best = candidate;
-                }
-                return best;
-            }
-            catch { return null; }
         }
 
         /// <summary>文件名里不能有 = + / 这类字符。</summary>

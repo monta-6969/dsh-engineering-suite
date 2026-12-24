@@ -252,7 +252,11 @@ function queryTokens(q) {
   for (const [cn, ens] of Object.entries(ALIASES)) {
     if (low.includes(cn)) for (const en of ens) tokens.add(en)
   }
-  return [...tokens].filter((tok) => tok.length >= 2)
+  // 单字中文是合法的检索词（用户/模型会直接搜「孔」「轴」「齿」）。以前一律
+  // 丢掉 length<2 的 token，于是 q="孔" 只剩别名 hole/circle/drill，标题里带
+  // 「孔」的原生条目反而不如 id 里带 circle 的接口条目（IDetailCircle）靠前。
+  // 保留单字中文；其余仍要求 >=2，避免 a/i 这类字母把目录全量召回。
+  return [...tokens].filter((tok) => tok.length >= 2 || /^[\u4e00-\u9fff]$/.test(tok))
 }
 
 /** 排序检索：标题 > id > execute.action > 分类 > 摘要 > 参数名 > 调用示例。

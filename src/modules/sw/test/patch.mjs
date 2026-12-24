@@ -28,7 +28,7 @@ if (!config.command || config.args.length === 0) {
 const serverName = config.serverName
 // 只验 command/args 能起 server 并列出工具；不带 config.env，否则 SW_MCP_BROKER_ENSURE 会去拉 SOLIDWORKS。
 // broker 路径由 test/broker*.mjs 单独覆盖。
-const child = spawn(config.command, config.args, { stdio: ['pipe', 'pipe', 'inherit'] })
+const child = spawn(config.command, config.args, { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true })
 let buffer = ''
 let nextId = 1
 const waiters = new Map()
@@ -57,9 +57,14 @@ child.stdout.on('data', (chunk) => {
 const send = (method, params) =>
   new Promise((resolvePromise, rejectPromise) => {
     const id = nextId++
-    waiters.set(id, resolvePromise)
-    // 起不来的进程只会静默不回答，超时必须自己设。
-    setTimeout(() => rejectPromise(new Error(`${method} 超时`)), 60_000)
+    const timer = setTimeout(() => {
+      waiters.delete(id)
+      rejectPromise(new Error(`${method} 超时`))
+    }, 60_000)
+    waiters.set(id, result => {
+      clearTimeout(timer)
+      resolvePromise(result)
+    })
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
   })
 

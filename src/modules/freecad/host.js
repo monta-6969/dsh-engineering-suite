@@ -1290,11 +1290,15 @@ export function draftFileText(board) {
 }
 
 // 旧板没有摘要时，仅允许更新字节与旧版导出完全一致的文件。
-export function saveWorkspaceDraft({ board, previous, dir, cwd, slug }) {
+export function saveWorkspaceDraft({ board, previous, dir, cwd, slug, targetFile }) {
   const binding = previous?.workspaceBinding
   const prior = binding?.file || previous?.workspaceFile
   const owner = sha256(path.resolve(dir))
-  const fresh = cwd ? path.resolve(cwd, 'drafts', slug + '.draftboard') : null
+  const explicit = typeof targetFile === 'string' && path.isAbsolute(targetFile)
+    && path.extname(targetFile).toLowerCase() === '.draftboard'
+    ? targetFile
+    : null
+  const fresh = explicit || (cwd ? path.resolve(cwd, 'drafts', slug + '.draftboard') : null)
   let file = prior || fresh
   if (!file) return { status: 'internal' }
 

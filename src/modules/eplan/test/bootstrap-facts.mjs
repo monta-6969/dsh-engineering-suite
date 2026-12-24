@@ -110,6 +110,32 @@ console.log('\n── 分支 1b：工具晚一步才挂上（会话刚开的常�
   check('就绪时也写明不翻工作区文件', ready.includes('不要翻工作区里的文件'), '')
 }
 
+console.log('\n── 分支 1c：PTC 根（只有 run_code）→ 立刻「未探测」，不白等 5 秒 ──')
+{
+  // 2026 审计 C-17.6：PTC 根下 mcp__eplan__workspace 永远查不到；旧代码先等
+  // MOUNT_WAIT_MS=5000 再去查 run_code。现在先查 run_code，出现就立刻返回 ready:null。
+  const seen = { get: [], execute: [] }
+  const tools = {
+    get(name) {
+      seen.get.push(name)
+      return name === 'run_code' ? { name, description: 'run_code', parameters: {} } : undefined
+    },
+    async execute() {
+      seen.execute.push(1)
+      return batch(successResult(REAL_BRIEF))
+    },
+  }
+  const started = Date.now()
+  const runtime = await runtimeFacts(tools) // 故意用默认 mountWaitMs（5000）
+  const elapsedMs = Date.now() - started
+  check('PTC 根：ready=null（未探测，不是 false）', runtime.ready === null, String(runtime.ready))
+  check('PTC 根：reason 说明 PTC / run_code', String(runtime.reason ?? '').includes('PTC') && String(runtime.reason ?? '').includes('run_code'))
+  check('PTC 根：不再空等 MOUNT_WAIT_MS=5 秒（<1.5 s 返回）', elapsedMs < 1500, `${elapsedMs} ms`)
+  check('PTC 根：不发起 tools.execute 侦察调用', seen.execute.length === 0)
+  check('PTC 根：不报 TOOL_NOT_REGISTERED', runtime.code !== 'TOOL_NOT_REGISTERED', String(runtime.code))
+  check('PTC 根：查过 run_code', seen.get.includes('run_code'), seen.get.slice(0, 6).join(','))
+}
+
 console.log('\n── 分支 2：工具在注册表里，但调用报错 ─────────────────────────')
 {
   const { tools, seen } = fakeTools({

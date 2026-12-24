@@ -19,6 +19,7 @@ function check(name, ok, detail) {
 }
 
 const CAD = join(root, 'C04-02.SLDPRT')
+const OUT_PATH = join(root, 'deliver', 'C04-03.SLDPRT')
 const failSentinel = join(root, 'fail-save')
 writeFileSync(CAD, 'v1')
 
@@ -26,7 +27,12 @@ const geometryV1 = {
   bodies: 1,
   massProperties: { volume: 24280.7 },
   boundingBox: { size: [60, 120, 6] },
-  holes: [{ diameter: 42, axisPoint: [0, 30, 0] }, { diameter: 42, axisPoint: [0, -30, 0] }],
+  // projectHoles 只接受「轴线垂直于投影面」的孔：真桥接器回包带 axisDir；旧 fake 只给
+  // axisPoint，positions/pitch 档就全部 unmeasured（fake 缺字段，不是产品回归）。
+  holes: [
+    { diameter: 42, axisPoint: [0, 30, 0], axisDir: [0, 0, 1] },
+    { diameter: 42, axisPoint: [0, -30, 0], axisDir: [0, 0, 1] },
+  ],
 }
 const geometryV2 = { ...geometryV1, massProperties: { volume: 24280.7 } }
 
@@ -36,6 +42,7 @@ import { appendFileSync, writeFileSync, existsSync } from 'node:fs'
 const OPS = ${JSON.stringify(opsPath)}
 const NL = String.fromCharCode(10)
 const CAD = ${JSON.stringify(CAD)}
+const OUT = ${JSON.stringify(OUT_PATH)}
 const G1 = ${JSON.stringify(geometryV1)}
 const G2 = ${JSON.stringify(geometryV2)}
 const FAIL_SENTINEL = ${JSON.stringify(failSentinel)}
@@ -47,12 +54,21 @@ function handle(op, args) {
     case 'status': return { ready: true, revision: 'fake-design', documents: [{ title: 'C04-02', path: CAD, saved: true }] }
     case 'cleanup': return { closed: [], remaining: 0 }
     case 'documents': return { documents: [{ title: 'C04-02', path: CAD, saved: true }] }
-    case 'inspect': return { document: { title: 'C04-02', path: CAD }, geometry: G1 }
+    // 2.0.0 deliver 的关闭重开回读：先 list 找与交付目标路径相同的那份，close 后
+    // open 回读。旧 fake 没有 list/open/close，deliver 直接 OPEN_LIST_UNKNOWN
+    // （是 fake 缺协议面，不是产品回归）。回读的 inspect 仍回 G1（bodies>0）。
+    case 'list': return { documents: [{ title: 'C04-03.SLDPRT', path: OUT, designId: 'c04-02', dirty: false }] }
+    case 'open': {
+      const path = args.path ?? OUT
+      return { opened: true, title: 'C04-03.SLDPRT', activeTitle: 'C04-03.SLDPRT', path, document: { title: 'C04-03.SLDPRT', path } }
+    }
+    case 'close': return { found: true, closed: ['C04-03.SLDPRT'], remaining: 0 }
+    case 'inspect': return { document: { title: 'C04-02', path: CAD }, geometry: G1, featureTree: [] }
     case 'edit': return { geometry: G2, applied: [{ param: 'pitch', mode: 'dimension' }], driven: [{ param: 'pitch', bound: true }], missing: [], dimensionBindings: {} }
     case 'save': {
       if (existsSync(FAIL_SENTINEL)) return { saved: false, errors: 1 }
       writeFileSync(args.path ?? CAD, 'v2')
-      return { saved: true, bytes: 2, path: CAD, repairedEquations: 0 }
+      return { saved: true, bytes: 2, path: args.path ?? CAD, repairedEquations: 0 }
     }
     case 'capture': return { saved: false }
     default: return {}
@@ -127,7 +143,10 @@ try {
   await session.start()
 
   // 1) 档位验收：期望值来自 design.json，全档应通过
-  const verify = await session.tool('inspect', { action: 'verify', designId: 'c04-02', tiers: ['file', 'geometry', 'dimensions', 'positions', 'topology'] })
+  // 2.0.0：verify 从 inspect 拆到按需组 qa（先 catalog.activate capability=qa）。
+  const activatedQa = await session.tool('catalog', { action: 'activate', capability: 'qa' })
+  check('激活 qa 分组', activatedQa.status === 'ok', activatedQa.summary)
+  const verify = await session.tool('qa', { action: 'verify', designId: 'c04-02', tiers: ['file', 'geometry', 'dimensions', 'positions', 'topology'] })
   const tiers = verify.changes?.tiers?.rows ?? []
   check('档位验收跑出了 rows', tiers.length >= 6, tiers.length)
   check('档位全部通过', tiers.every((row) => row.status === 'pass'), tiers.filter((row) => row.status !== 'pass'))
@@ -160,14 +179,14 @@ try {
   const failedSave = await session.tool('model', { action: 'edit', designId: 'c04-02', changes: { pitch: 66 } })
   check('存盘失败 → 失败', failedSave.status === 'failed', failedSave.summary)
   check('错误码 EDIT_ROLLED_BACK', failedSave.extra?.error?.code === 'EDIT_ROLLED_BACK', failedSave.extra?.error?.code)
+  check('回滚保留 SaveAs3 错误码', failedSave.extra?.error?.detail?.causeDetail?.errors === 1)
   check('回滚后文件字节不变', Buffer.compare(before, readFileSync(CAD)) === 0)
   check('design.json 没被写成新版本', JSON.parse(readFileSync(designFileFor(CAD), 'utf8')).revision === 3)
   rmSync(failSentinel, { force: true })
 
   // 6) deliver 时把 design.json / manifest.json 落到 CAD 旁边
-  const outDir = join(root, 'deliver')
-  mkdirSync(outDir, { recursive: true })
-  const outPath = join(outDir, 'C04-03.SLDPRT')
+  check('deliver 之前目标目录不存在', !existsSync(join(root, 'deliver')))
+  const outPath = OUT_PATH
   const delivered = await session.tool('deliver', {
     designId: 'c04-02', kind: 'sldprt', path: outPath, force: 'manual', reason: '离线测试',
   })

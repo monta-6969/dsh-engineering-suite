@@ -30,13 +30,13 @@
 
 | 工具 | 参数 | 宿主 op |
 |---|---|---|
-| `workspace` | `action*`: brief\|focus\|status\|list_pages\|open_project\|create_project\|open_page\|present\|wait\|plan_get\|plan_put\|claim\|release；`mode`(focus)、`jobId`(wait)；`list{filter,limit,includePlacements}`、`open{name,path,dir,focus}`、`create{name,template,creator,dir,dryRun}`、`present{width,theme,wait,waitMs}`、`plan[]` | 转调 `status` / `pages` / `project_open` / `project_create` / `page_open` / `look` |
-| `symbol_catalog` | `action*`: search\|pins\|lookup\|annotate；`library`、`filter`、`limit(≤200)`、`offset`、`refresh`、`symbols[]`、`symbol`、`concept`、`usage`、`query`、`project` | `symbols` / `symbol_info` / `knowledge_get` / `knowledge_annotate` |
-| `page_create` | 同 0.4.0：`name`\|`page`、`type`、`append`、`nodes`、`texts`、`grid`、`layout`、`reveal`、`width`、`template`、`dryRun`、`project` | `page_create` |
-| `page_edit` | `action*`: insert_symbol\|set_properties\|relocate\|relabel\|delete_placement\|draw_graphics\|box；`insert{symbol,library,variant,at,deviceTag,props}`、`select{objectId,deviceTag,index}`、`get[]`/`set{}`、`at`/`offset`(relocate)、`to`(relabel)、`draw[{kind,from,to,at,points,text,height,width,color}]`、`box{from,to,color,width,deviceTag,pins[]}`；老的平铺写法仍接受（passthrough） | `symbol_insert` / `props` / `placement_move` / `placement_relabel` / `placement_delete` / `draw` / `box` |
+| `workspace` | `action*`: brief\|focus\|status\|list_pages\|open_project\|create_project\|open_page\|present\|wait\|plan_get\|plan_put\|claim\|release；`mode`(focus)、`jobId`(wait)、`eplanExe`/`variant`/`projectPath`(launch)、`owner`(claim，省略=当前进程 mcp:<pid>)；`list{filter,limit,includePlacements}`、`open{name,path,dir,focus}`、`create{name,template,creator,dir,dryRun}`、`present{width,theme,wait,waitMs}`、`plan[]` | 转调 `status` / `pages` / `project_open` / `project_create` / `launch` / `page_open` / `look` |
+| `symbol_catalog` | `action*`: search\|pins\|lookup\|annotate\|visual；`library`、`filter`、`limit(≤200)`、`offset`、`refresh`、`symbols[]`、`symbol`、`concept`、`usage`、`verified`、`query`、`project` | `symbols` / `symbol_info` / `knowledge_get` / `knowledge_annotate` |
+| `page_create` | 同 0.4.0：`name`\|`page`、`type`、`append`、`nodes`、`texts`、`grid`、`layout`、`reveal`、`width`、`dryRun`、`force`、`project`（`template` 宿主从未实现，已移除） | `page_create` |
+| `page_edit` | `action`（单步必填；`ops[]` 批量时各步自带）：insert_symbol\|set_properties\|relocate\|relabel\|delete_placement\|draw_graphics\|box；`insert{symbol,library,variant,at,deviceTag,props}`、`select{objectId,deviceTag,index}`（index 为 AllPlacements 0 基下标；relabel 用 index 时仅限 Function）、`get[]`/`set{}`、`at`/`offset`(relocate)、`to`(relabel)、`draw[{kind,from,to,at,points,text,height,width,color}]`、`box{from,to,color,width,deviceTag,pins[]}`；老的平铺写法仍接受（passthrough） | `symbol_insert` / `props` / `placement_move` / `placement_relabel` / `placement_delete` / `draw` / `box` |
 | `page_delete` | `page*`、`project`、`dryRun` | `page_delete` |
-| `page_inspect` | `format*`: structure\|image\|both；`page*`、`project`、`view: summary\|list\|full`、`only[]`、`limit`、`refresh`、`members`、`render{width,theme,image}` | `inspect` / `look`；JS 侧压实（summary≈1.4 KB，full 才带引脚坐标） |
-| `validate` | `page*`、`project`、`grid`、`pageSize[]`、`expectDevices[]` | `check` + `inspect`；几何门禁在 JS 侧算，返回 `verdict: pass\|warn\|fail` |
+| `page_inspect` | `format*`: structure\|image\|both；`page*`、`project`、`view: summary\|list\|full`、`only[]`、`limit`、`refresh`、`members`、`render{width,theme,image}` | `inspect` / `look`；JS 侧压实（summary≈1.4 KB，full 才带引脚坐标）；full 的 `pins[].location` / `propertyPlacements[].at` 是**页面绝对坐标**；list 的 `rows[].i` 是 AllPlacements 0 基下标 |
+| `validate` | `page*`、`project`、`grid`、`pageSize[]`、`expectDevices[]` | `check` + `inspect`；几何门禁在 JS 侧算，返回 `verdict: pass\|warn\|fail`；check/inspect 任一没跑成 → 强制 `fail` + errors「校验未能执行」 |
 | `export` | `kind*`、`pages`、`outDir`、`fileName`、`project`、`wait`(false 回 jobId)、`waitMs`；作业由 `workspace` / `operation_history` 的 `action="wait"` 收 | `export` |
 | `manual` | `action*: outline\|search\|render`、`path*`、`from`、`to`、`scale`、`queries` | `pdf` |
 | `operation_history` | `project`、`page`、`operation_id`、`limit` | `op_history` |
@@ -92,7 +92,7 @@ project_create probe_props check page_open page_delete
 | `op_history` | `project` `page` `operation_id` `limit` | M2 |
 | `op_rollback` | `operation_id` | M2 |
 | `knowledge_get` | `symbol` `library` `query` | M3 |
-| `knowledge_annotate` | `symbol` `library` `concept` `usage` | M3 |
+| `knowledge_annotate` | `symbol` `library` `concept` `usage` `verified`（bool，true → source:"verified"） | M3 |
 
 0.6.0 新增 3 个（增量改页；引导脚本热重载，build 完即可用）：
 
@@ -104,7 +104,7 @@ project_create probe_props check page_open page_delete
 
 ## 三、操作记录格式
 
-位置 `C:\Users\Public\EPLAN\Data\eplan-mcp\ops\<project>.jsonl`，一行一条，追加写，重启不丢，**不注入上下文**。
+位置 `%TEMP%\eplan-mcp\ops\<project>.jsonl`，一行一条，追加写，重启不丢，**不注入上下文**。
 
 ```json
 {

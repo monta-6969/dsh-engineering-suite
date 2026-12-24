@@ -39,7 +39,7 @@
 | `page_edit` | `insert_symbol` / `set_properties` / `relocate` / `relabel` / `delete_placement` / `draw_graphics` / `box`；`ops:[…]` 一次提交多步，中途失败即停 | **是** |
 | `page_delete` | 删整页（清理过程页），支持 `dryRun` | **是** |
 | `page_inspect` | `structure` 倒对象、坐标、引脚 / `image` 渲染成图**直接返回图片** / `both` | 否 |
-| `validate` | 手绘假导线、设备标识重复、元件不在栅格、孤立引脚，外加 `appearance` 版面数字 | 否 |
+| `validate` | 手绘假导线、设备标识重复、元件不在栅格（EPLAN 自检）+ 同变体符号叠放、不同符号引脚共点、本体重叠、文字压符号、超图框（几何）+ `appearance` 版面数字；EPLAN 自检或页面结构读取没跑成时一律 fail，不给「可以交付」 | 否 |
 | `export` | PNG / PDF / DXF；大项目 `wait:false` 先拿 jobId | 否 |
 | `manual` | 把 PDF 手册页面渲染成图给你看（`outline` / `search` / `render`） | 否 |
 | `operation_history` | 查真实发生过的写操作，含前后状态与能否回退 | 否 |
@@ -127,7 +127,7 @@ native/bridge/bin/EplanBridge.exe    .NET Remoting 客户端
 4. **深色渲染。** EPLAN 导出只有打印配色（白底蓝符号），没有参数可选。宿主在渲染后按像素重新上色成用户屏幕上的深色方案（黑底、黄符号、红导线、白图框），要白底交付图时传 `theme:"light"`。
 5. **录屏真能看懂。** 一次 ffmpeg 出每秒整屏序列 + 顶部标题条，按「刷新重画」切阶段（最小 15 秒），每段取最稳的一帧，语音按响度切段逐段转写（服务只回整段文字、不带时间戳，不自己切就永远对不上画面）。图是 JPEG q3、长边 1600、**逐张发、绝不拼图** —— 同一帧 PNG 要 700 KB。
 6. **缓存与显卡解码。** 摘要按 `sha1(路径:字节:时间戳)` 落盘，第二次调用不解码；要某一秒的整页图只回那一张，几分之一秒。采样解码默认走显卡，关键在**哪些帧被拷回内存**：解码和 `fps` 都留在显存里，只把每秒那一帧 `hwdownload` 回来 —— 带 `-hwaccel_output_format` 逐帧隐式下载反而比纯 CPU 慢 2 倍。解不了会自动降级回软件解码。
-7. **失败就说事实，不让模型猜。** 超时不再是一个笼统的 `EPLAN_TIMEOUT`：桥接器枚举 EPLAN 的 `#32770` 窗口，报 `EPLAN_BLOCKED_BY_DIALOG` 并写出对话框标题；探测 2 秒无响应就标记不健康；**同一错误同一参数再来一次直接劝停**并给替代动作；符号名写错（`DCP`）直接给候选（`RCP`）和下一步。
+7. **失败就说事实，不让模型猜。** 超时不再是一个笼统的 `EPLAN_TIMEOUT`：桥接器枚举 EPLAN 的 `#32770` 窗口，报 `EPLAN_BLOCKED_BY_DIALOG` 并写出对话框标题；**超时预算（timeoutMs）原样传给桥接器**，JS 与 bridge 不再各等各的；慢但健康的渲染不会被中途探针误判成模态框（只有桥接器真的报阻塞才标 stuck，任务完成即清除）；**同一错误同一参数再来一次直接劝停**并给替代动作；符号名写错（`DCP`）直接给候选（`RCP`）和下一步。
 8. **工具面固定。** 各模式工具面一字不差。少裁几个工具省不下多少 token，却会让提示词前缀变化、把缓存打断 —— 稳定前缀比小工具面更值钱。
 9. **多实例护栏。** 同一台机器开两个 EPLAN，项目被抢会产生模态框，MCP 干等到超时、用户看到的是「卡死」。所以开项目前先问当前实例、再用 .NET `FileShare.None` 独占探测 `.lck`（Node 的 `fs.open` 一律共享，永远得出「没锁」的错误结论），被占就返回 `PROJECT_LOCKED_BY_OTHER_INSTANCE` 而不是硬开；`launch` 也遵守「探测不到 ≠ 没在跑」，不许起第二个实例。
 10. **不碰窗口。** 切页只切软件内的当前页：不最大化、不置顶、不抢前台、不改窗口尺寸位置。
@@ -152,6 +152,12 @@ native/bridge/bin/EplanBridge.exe    .NET Remoting 客户端
 | ffmpeg（可选） | 只有录屏摘要和量图需要；找不到报 `VIDEO_NO_FFMPEG`，可用 `EPLAN_MCP_FFMPEG` 指定 |
 
 ### 安装
+
+> **随 `dsh-engineering-suite` 使用时**：EPLAN 在 v2.0.0 默认停用（根 `cordis.patch.yml` 没有 EPLAN 行）。
+> 启用时把本模块 `cordis.patch.yml` 的 preset 行并进根配置——其中套件内插件名必须是
+> `dsh-engineering-suite/modules/eplan/preset/*.js`（旧的 `dsh-eplan/preset/*.js` 在套件里解析不到）。
+> 套件内 setup 是 `node node_modules/dsh-engineering-suite/src/modules/eplan/setup.mjs`；
+> 下面 `dsh-eplan` 的命令是模块独立发布时的历史路径，套件用户按上面的路径替换即可。
 
 ```powershell
 # 1. 装进 DSH profile 并加进 dsh.profile.bundles

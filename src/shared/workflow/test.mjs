@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { convertDraftToSpec, mergeSpec } from './draft2spec.mjs';
-import { buildBrief, buildTaskSlice, cascadeStale, checkSpec, markItem, pickNextTask, pickNextTasks } from './runner.mjs';
+import { buildBrief, buildTaskSlice, cascadeStale, checkSpec, dshmFallbackPaths, findDshm, isUsableLauncher, markItem, pickNextTask, pickNextTasks } from './runner.mjs';
 
 import { sandbox, markSample } from './test-fixture.mjs';
 import './guard-tests.mjs';
@@ -182,7 +182,7 @@ test('checkSpec catches dangling interfaces, interference on verified parts, and
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-test('runner next --dispatch --dry-run emits valid dshm run command', { skip: true }, () => {
+test('runner next --dispatch --dry-run emits valid dshm run command', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eng-auto-dry-'));
   try {
     const specPath = path.join(tmpDir, 'spec.json');
@@ -193,14 +193,48 @@ test('runner next --dispatch --dry-run emits valid dshm run command', { skip: tr
     };
     fs.writeFileSync(specPath, JSON.stringify(convertDraftToSpec(board, { rootDir: tmpDir }), null, 2));
     const runnerPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'runner.mjs');
-    const out = spawnSync(process.execPath, [runnerPath, 'next', specPath, '--dispatch', '--dry-run'], { encoding: 'utf8' });
+    // 不依赖本机是否真的装了 dshm：dry-run 只解析并打印命令，用显式 DSHM_PATH 注入
+    // 一个可验证的假启动器（路径故意带空格，同时覆盖参数引用）。
+    const fakeDshm = path.join(tmpDir, 'fake dshm.cmd');
+    fs.writeFileSync(fakeDshm, '@echo off\r\nrem dry-run only: never executed\r\n');
+    const out = spawnSync(process.execPath, [runnerPath, 'next', specPath, '--dispatch', '--dry-run'], {
+      encoding: 'utf8',
+      env: { ...process.env, DSHM_PATH: fakeDshm },
+    });
     assert.equal(out.status, 0, out.stderr);
+    assert.match(out.stdout, /\[dry-run\]/);
     assert.match(out.stdout, /run --preset sw-native/);
     assert.match(out.stdout, /--text-file/);
     assert.match(out.stdout, /--no-wait/);
+    assert.ok(out.stdout.includes(fakeDshm), out.stdout);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('findDshm resolves the repo sibling fallback path and rejects stale command shims', (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eng-auto-dshm-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const good = path.join(tmpDir, 'dshm.exe');
+  const dead = path.join(tmpDir, 'dead-dshm.cmd');
+  fs.writeFileSync(good, 'stub-launcher');
+  fs.writeFileSync(dead, '@echo off\r\nnode "C:\\definitely-missing\\dsh-codex 桥接\\local\\dsh.mjs" %*\r\n');
+  assert.equal(isUsableLauncher(good), true);
+  assert.equal(isUsableLauncher(dead), false, 'shim pointing at a missing script must not count as dshm');
+
+  // 显式 DSHM_PATH 是权威覆盖；不可用时返回 null，不静默换别的。
+  assert.equal(findDshm(tmpDir, { env: { DSHM_PATH: good }, fallbackPaths: [] }), good);
+  assert.equal(findDshm(tmpDir, { env: { DSHM_PATH: dead }, fallbackPaths: [good] }), null);
+
+  // where 命中多个时跳过坏包装器，取第一个可用项；fallback 同样要校验可用性。
+  assert.equal(findDshm(tmpDir, { env: {}, where: () => [dead, good], fallbackPaths: [] }), good);
+  assert.equal(findDshm(tmpDir, { env: {}, where: () => [dead], fallbackPaths: [dead, good] }), good);
+  assert.equal(findDshm(tmpDir, { env: {}, where: () => [], fallbackPaths: [dead] }), null);
+
+  // 旧代码少了上一级（解析到 <repo>/src/dsh插件/...）；正确位置是仓库同级 dsh插件/dsh-codex 桥接。
+  const expected = path.resolve(HERE, '..', '..', '..', '..', 'dsh-codex 桥接', '启动.cmd');
+  assert.deepEqual(dshmFallbackPaths(), [expected]);
+  assert.equal(expected.includes(`${path.sep}src${path.sep}dsh插件`), false);
 });
 
 test('cascadeStale propagates stale downstream, pickNextTasks enforces mutex, and markItem tracks strikes', (t) => {

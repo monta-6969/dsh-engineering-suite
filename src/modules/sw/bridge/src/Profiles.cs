@@ -37,6 +37,7 @@ namespace SwMcp
             public double Diameter;
             public double[] Centre;
             public string BindName;
+            public ISketchSegment Segment;
         }
 
         /// <summary>Creates the sketch that <paramref name="spec"/> describes and
@@ -108,6 +109,7 @@ namespace SwMcp
                             Diameter = d,
                             Centre = c,
                             BindName = BindName(p, "diameter", null),
+                            Segment = seg,
                         });
                         break;
                     }
@@ -176,11 +178,10 @@ namespace SwMcp
                     foreach (PendingCircle pc in circles)
                     {
                         List<string> diagnostics = new List<string>();
-                        List<IDisplayDimension> dims = SketchDimensioner.DimensionCircles(
-                            doc, sketch, pc.Diameter,
-                            new List<double[]> { pc.Centre }, diagnostics);
+                        IDisplayDimension dim = SketchDimensioner.DimensionCircleSegment(
+                            doc, sketch, pc.Segment, pc.Diameter, pc.Centre, diagnostics);
                         foreach (string d in diagnostics) result.Notes.Add(d);
-                        if (dims == null || dims.Count == 0)
+                        if (dim == null)
                         {
                             result.Parametric = false;
                             result.Notes.Add("circle at (" + pc.Centre[0] + ", " + pc.Centre[1]
@@ -193,7 +194,7 @@ namespace SwMcp
                                 + ") has a dimension but no bind name");
                             continue;
                         }
-                        result.Bindings[pc.BindName] = dims[0];
+                        result.Bindings[pc.BindName] = dim;
                     }
                 }
             }

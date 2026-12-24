@@ -51,8 +51,14 @@ try {
   console.log('cwd          :', process.env.SystemRoot ?? 'C:\\')
   console.log('tools        :', tools.tools?.map((t) => t.name).join(', '))
 
-  const status = await send('tools/call', { name: 'workspace', arguments: { action: 'status' } })
-  const payload = JSON.parse(status.content?.[0]?.text ?? '{}')
+  // 2.0.0：status 从 workspace 迁到按需组 workspace_ops（先 activate，再到下一轮可见/可调）。
+  await send('tools/call', { name: 'catalog', arguments: { action: 'activate', capability: 'workspace_ops' } })
+  const status = await send('tools/call', { name: 'workspace_ops', arguments: { action: 'status' } })
+  if (status?.isError || status?.code) {
+    console.error('workspace_ops status 调用失败：', status?.message ?? status?.code)
+    process.exitCode = 1
+  }
+  const payload = JSON.parse(status?.content?.[0]?.text ?? '{}')
   console.log('status       :', payload.status, '|', payload.summary)
   console.log('skills       :', payload.capabilities?.skills?.items?.map((s) => `${s.name}=${s.present}`).join(', '))
   console.log('bridge       :', payload.capabilities?.solidworks?.ready ? 'attached' : 'not attached')

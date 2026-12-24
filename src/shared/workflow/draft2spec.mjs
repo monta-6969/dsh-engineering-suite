@@ -4,7 +4,7 @@
  * 并支持在已有 spec.json 上做无损增量合并（几何变动自动置 stale）。
  */
 import { cascadeStale, checkSpec } from './runner.mjs';
-import { designRevision } from './cad-evidence.mjs';
+import { designRevision, metricContractProblem } from './cad-evidence.mjs';
 import { assertCurrent, canonicalJson, commitFile, snapshot } from './file-commit.mjs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -292,13 +292,22 @@ export function convertDraftToSpec(board, options = {}) {
     });
   }
   for (const con of Array.isArray(req.constraints) ? req.constraints : []) {
+    const id = String(con.id || `C-${metrics.length + 1}`);
+    const target = con.value ?? null;
+    const unit = con.unit ?? null;
+    const tolerance = con.tol ?? con.tolerance ?? null;
+    // 约束默认是声明文本，不是自动验收项。只有同时给出数值 target、可机检单位和
+    // 非负公差，才具备验收方式并标 mandatory；否则只保留为参考指标，避免
+    // “任意已验证总装”把无法测量的 prose 约束静默闭环。
+    const measurable = Number.isFinite(target) && Number.isFinite(tolerance) && tolerance >= 0 &&
+      metricContractProblem({ id, target, unit, tolerance }) === null;
     metrics.push({
-      id: String(con.id || `C-${metrics.length + 1}`),
+      id,
       text: String(con.statement || con.text || con.label || JSON.stringify(con)),
-      target: con.value ?? null,
-      unit: con.unit ?? null,
-      tolerance: null,
-      mandatory: true,
+      target,
+      unit,
+      tolerance,
+      mandatory: measurable,
     });
   }
 
@@ -310,10 +319,9 @@ export function convertDraftToSpec(board, options = {}) {
     invariants: Array.isArray(d.invariants) ? d.invariants.map(String) : [],
   }));
 
-  const assumptions = [];
+  const assumptionRows = [];
   for (const item of Array.isArray(req?.source?.assumed) ? req.source.assumed : []) {
-    assumptions.push({
-      id: `SUP-${assumptions.length + 1}`,
+    assumptionRows.push({
       item: typeof item === 'string' ? item : String(item.item || JSON.stringify(item)),
       value: item?.value ?? null,
       unit: item?.unit ?? null,
@@ -322,6 +330,10 @@ export function convertDraftToSpec(board, options = {}) {
       status: 'open',
     });
   }
+  // 首次生成也去重：同一 item 多次出现时后一条覆盖前一条，编号连续分配。
+  const assumptions = dedupeAssumptions(assumptionRows).map((row, index) => ({
+    id: `SUP-${index + 1}`, ...row,
+  }));
 
   for (const rel of Array.isArray(design?.relations) ? design.relations : []) {
     if (rel?.a && rel?.b) {
@@ -408,6 +420,51 @@ function stableRows(previous = [], incoming = [], keyOf, prefix, merge) {
     const prev = old.get(key);
     return prev ? { ...prev, ...merge(prev, row), id: prev.id } : { ...row, id: next.get(key) };
   });
+}
+
+const ASSUMPTION_DRAFT_FIELDS = ['item', 'value', 'unit', 'impact', 'verifyMethod'];
+
+function assumptionKey(row) {
+  return String(row?.item ?? '').trim();
+}
+
+// 同一 item 是稳定键。重复 item 不再让 stableRows 抛错：
+//   - 草稿（incoming）内重复：后一条是用户最后一次编辑，保留首次出现的位置；
+//   - 旧规格（previous）里历史遗留的重复：保留第一条的 id/人工状态，其余字段做兜底。
+function dedupeAssumptions(rows, previous = false) {
+  const byKey = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || typeof row !== 'object') continue;
+    const key = assumptionKey(row);
+    if (!key) continue;
+    const seen = byKey.get(key);
+    if (!seen) byKey.set(key, row);
+    else byKey.set(key, previous ? { ...row, ...seen } : { ...seen, ...row });
+  }
+  return [...byKey.values()];
+}
+
+// incoming 只更新草稿字段；id、status（open/confirmed/waived）以及用户或工具附加的
+// 人工字段一律保留。草稿删除某个 item 时该 assumption 会从规格移除，并在 syncDraft
+// 的 removed.assumptions 中出现，受 --review 删除确认约束。
+function mergeAssumptionRow(prev, inc) {
+  const next = { ...prev };
+  for (const field of ASSUMPTION_DRAFT_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(inc, field)) next[field] = inc[field];
+  }
+  next.item = inc.item ?? prev.item;
+  next.id = prev.id;
+  return next;
+}
+
+function mergeAssumptions(previous, incoming) {
+  return stableRows(
+    dedupeAssumptions(previous, true),
+    dedupeAssumptions(incoming, false),
+    assumptionKey,
+    'SUP-',
+    mergeAssumptionRow,
+  );
 }
 
 function mergeById(existingList, incomingList, mergeItemFn) {
@@ -556,12 +613,9 @@ export function mergeSpec(existing, incoming) {
     };
   });
 
-  // Preserve custom assumptions & decisions
-  const previousAssumptions = existing.assumptions || [];
-  const seen = new Set(previousAssumptions.map(a => a.item));
-  const additions = (incoming.assumptions || []).filter(a => !seen.has(a.item));
-  const assumptions = stableRows(previousAssumptions, [...previousAssumptions, ...additions],
-    a => a.item, 'SUP-', prev => prev);
+  // 草稿是 assumption 存在性与草稿字段的来源；人工状态与 id 只在仍然存在的 item 上保留。
+  // 删除会经 syncDraft 的 removed.assumptions 暴露并需要 --review。
+  const assumptions = mergeAssumptions(existing.assumptions, incoming.assumptions);
 
   const decisions = mergeById(existing?.decisions, incoming?.decisions, (prev, inc) => ({
     ...prev,
@@ -653,6 +707,12 @@ export function syncDraft(boardPath, specPath, options = {}) {
   if (!Array.isArray(board?.parts) || !board.parts.length || board.parts.some(p => !p?.id)) {
     throw new Error('草稿缺少有效零件或 ID');
   }
+  // rev 必须可比较：缺省/null 按 0 处理（兼容早期无 rev 的草稿），字符串、NaN、
+  // Infinity 一律拒绝，避免 `3 < "5"` 一类比较把版本回退护栏绕过。
+  const boardRev = board.rev === undefined || board.rev === null ? 0 : board.rev;
+  if (typeof boardRev !== 'number' || !Number.isFinite(boardRev)) {
+    throw new Error(`草稿 rev 必须是有限数字，收到 ${JSON.stringify(board.rev)}`);
+  }
   if (existing) {
     for (const key of ['parts', 'assemblies', 'electrical', 'interfaces', 'assumptions', 'decisions', 'history']) {
       const rows = existing[key];
@@ -674,7 +734,16 @@ export function syncDraft(boardPath, specPath, options = {}) {
         (!from || path.basename(from, path.extname(from)) === existing.project.name)) {
       throw new Error('草稿标题与原项目不符，请另存候选');
     }
-    if (Number.isFinite(existing.project.sourceRev) && board.rev < existing.project.sourceRev) {
+    // 旧规格可能把 sourceRev 存成数字字符串（旧版同步的漏洞）。比较前统一按数值
+    // 归一化；非数字的旧值拒绝，绝不当作“没有来源版本”而放行。
+    let previousRev = 0;
+    const rawPreviousRev = existing.project?.sourceRev;
+    if (rawPreviousRev !== undefined && rawPreviousRev !== null) {
+      const parsed = typeof rawPreviousRev === 'number' ? rawPreviousRev : Number(rawPreviousRev);
+      if (!Number.isFinite(parsed)) throw new Error('原规格 project.sourceRev 无效，请先修复');
+      previousRev = parsed;
+    }
+    if (boardRev < previousRev) {
       throw new Error('草稿版本回退，请另存候选');
     }
   }
@@ -683,13 +752,13 @@ export function syncDraft(boardPath, specPath, options = {}) {
     cadDir: options.cadDir || '20-CAD', rootDir: path.dirname(target), sourceBoard: source,
   });
   incoming.project.sourceTitle = board.title || '';
-  incoming.project.sourceRev = board.rev ?? null;
+  incoming.project.sourceRev = boardRev;
   incoming.project.sourceBytes = raw.length;
   let spec = existing ? mergeSpec(existing, incoming) : incoming;
   const removed = {};
   const added = {};
   if (existing) {
-    for (const group of ['parts', 'assemblies', 'electrical', 'interfaces']) {
+    for (const group of ['parts', 'assemblies', 'electrical', 'interfaces', 'assumptions']) {
       const ids = new Set(spec[group].map(i => i.id));
       const prevIds = new Set(existing[group].map(i => i.id));
       const created = [...ids].filter(id => !prevIds.has(id));

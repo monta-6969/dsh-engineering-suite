@@ -369,14 +369,18 @@ const brokerEntry = (clock, pid, extra = {}) => ({
   const calls = []
   const brokerResult = { reaped: [{ pid: 1501 }], skipped: [], reason: 'suite-cleanup' }
   const result = await reapTestInstances(async (tool, args) => { calls.push({ tool, args }); return brokerResult })
-  check('workspace reap：调用 workspace 工具', calls[0]?.tool === 'workspace', calls[0]?.tool)
+  // 2.0.0：reap 从 workspace 迁到按需组 workspace_ops；helper 先 catalog.activate 再调
+  // workspace_ops（旧的 workspace 调用是兼容回退，当前工具面不会走）。
+  check('workspace reap：先激活 workspace_ops（catalog.activate）',
+    calls[0]?.tool === 'catalog' && calls[0]?.args?.action === 'activate' && calls[0]?.args?.capability === 'workspace_ops', calls[0])
+  check('workspace reap：调用的是 workspace_ops 工具（不再是旧 workspace）', calls[1]?.tool === 'workspace_ops', calls[1]?.tool)
   check('workspace reap：参数是 {action:reap,tag:test,includeDocs,dryRun}',
-    calls[0]?.args?.action === 'reap' && calls[0]?.args?.tag === 'test' && calls[0]?.args?.includeDocs === true && calls[0]?.args?.dryRun === false,
-    calls[0]?.args)
+    calls[1]?.args?.action === 'reap' && calls[1]?.args?.tag === 'test' && calls[1]?.args?.includeDocs === true && calls[1]?.args?.dryRun === false,
+    calls[1]?.args)
   check('workspace reap：broker 的返回原样透传', result.reaped?.[0]?.pid === 1501, result)
   await reapTestInstances(async (tool, args) => { calls.push({ tool, args }); return { ok: true } }, { includeDocs: false, dryRun: true })
   check('workspace reap：includeDocs/dryRun 可以显式关掉',
-    calls[1]?.args?.includeDocs === false && calls[1]?.args?.dryRun === true, calls[1]?.args)
+    calls[3]?.args?.includeDocs === false && calls[3]?.args?.dryRun === true, calls[3]?.args)
   check('workspace reap：tool 不是函数时降级为 skipped', (await reapTestInstances(null)).skipped === 'no-tool')
   const failed = await reapTestInstances(async () => { throw new Error('reap boom') })
   check('workspace reap：工具异常时带回 error 不炸测试', failed.error === 'reap boom', failed)

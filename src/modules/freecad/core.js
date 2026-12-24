@@ -452,6 +452,17 @@ const CREASE_DOT = Math.cos((32 * Math.PI) / 180)
 const EDGE_WIDTH = 1.15
 const ALIGN_DOT = 0.9
 const FEATURE_KINDS = ['bore', 'boss', 'slot', 'tap']
+const EXTENDED_FEATURE_KINDS = [
+  'pocket',
+  'flange_pocket',
+  'counterbore',
+  'dowel',
+  'retaining_arc',
+  'chamfer',
+  'fillet',
+  'keyway',
+  'groove',
+]
 // `links[].kind` 的装配接头（非传动副）。weld = 焊在一起 / 铸造一体 / 不可拆的固定连接：
 // 它和 bolt/press/slide/pin 的区别只是「可不可拆」，对检查器的作用相同——
 // 告诉 inspectBoard「这一对不是撞上了」。专门给它一个词，是因为真板子上最大的
@@ -613,11 +624,11 @@ export function sanitizeColor(value) {
   return undefined
 }
 
-/** 零件 / 特征的稳定标识：字母数字和 - _，最多 16 字；大小写照原样保留，引用时按原样匹配。 */
+/** 零件 / 特征的稳定标识：字母数字和 - _，最多 64 字；大小写照原样保留，引用时按原样匹配。 */
 export function sanitizeId(value) {
   if (typeof value !== 'string') return ''
   const text = value.trim()
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$/.test(text)) return ''
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(text)) return ''
   return text
 }
 
@@ -1026,8 +1037,13 @@ function readFeature(raw, field, shape, extent, warnings) {
     return invalid(field, '特征必须是对象，如 { kind:"bore", dia:8 }')
   }
   const kind = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : ''
+  if (EXTENDED_FEATURE_KINDS.includes(kind)) {
+    // 扩展加工特征元数据（如 pocket / flange_pocket / counterbore / dowel / retaining_arc）：
+    // 原样保留字段，确保 .draftboard 往返读写不丢工程语义。
+    return { ...raw, kind }
+  }
   if (!FEATURE_KINDS.includes(kind)) {
-    return invalid(`${field}.kind`, `特征 kind 只能是 ${FEATURE_KINDS.join(' / ')}，收到 ${JSON.stringify(raw.kind)}`)
+    return invalid(`${field}.kind`, `特征 kind 只能是 ${FEATURE_KINDS.join(' / ')}（或扩展 ${EXTENDED_FEATURE_KINDS.join(' / ')}），收到 ${JSON.stringify(raw.kind)}`)
   }
   const halfW = extent[0] / 2
   const halfD = extent[1] / 2
@@ -1460,8 +1476,9 @@ export function normalize(input, options) {
           const parsed = readFeature(raw.features[fi], `${field}.features[${fi}]`, shape, extent, warnings)
           if (parsed && parsed.ok === false) return parsed
           if (!parsed) continue
-          // 螺孔在盒体/板上和普通孔一样挖穿，只是多画一圈螺纹。
-          if (spec.axial) {
+          const isExtended = EXTENDED_FEATURE_KINDS.includes(parsed.kind)
+          // 螺孔在盒体/板上和普通孔一样挖穿，只是多画一圈螺纹；扩展加工元数据原样保留。
+          if (!isExtended && spec.axial) {
             if (parsed.kind !== 'bore') {
               warnings.push(`${field}.features[${fi}]：${shape} 只支持过轴线的孔，其它特征已忽略`)
               continue
@@ -1472,10 +1489,10 @@ export function normalize(input, options) {
             parsed.at = [0, 0]
             parsed.through = true
             parsed.depth = dims[1]
-          } else if (!spec.flat) {
+          } else if (!isExtended && !spec.flat) {
             warnings.push(`${field}.features[${fi}]：${shape} 不支持特征，已忽略（换 box/plate/cylinder 才画得出细节）`)
             continue
-          } else if ((shape === 'rack' || shape === 'link') && parsed.kind !== 'bore' && parsed.kind !== 'tap') {
+          } else if (!isExtended && (shape === 'rack' || shape === 'link') && parsed.kind !== 'bore' && parsed.kind !== 'tap') {
             warnings.push(`${field}.features[${fi}]：${shape} 只画得出通孔，${parsed.kind} 已忽略`)
             continue
           }
@@ -1539,7 +1556,16 @@ export function normalize(input, options) {
     //
     // 通用化之后统一补一条 derived 的 bore 特征：localMesh 和 holesOf 都靠 features
     // 认孔，只挂一个 hole 字段而不落成特征，下游会一半看得见一半看不见。
-    if (hole === undefined && finiteNumber(raw.hole) && raw.hole > 0 && spec.axial) {
+    if (
+      hole === undefined
+      && finiteNumber(raw.hole)
+      && raw.hole > 0
+      && spec.axial
+      && shape !== 'bearing'
+      && shape !== 'washer'
+      && shape !== 'nut'
+      && shape !== 'torus'
+    ) {
       const asked = round2(raw.hole)
       if (asked < dims[0]) {
         hole = asked
@@ -1601,7 +1627,9 @@ export function normalize(input, options) {
     // 轴承的内孔是它**尺寸的一部分**（dims: [外径, 内径, 宽]），不是可选的 features。
     // 不把 dims[1] 记进 hole，下游所有「能不能穿过去」的判断都看不见这圈孔：
     // 轴穿轴承会被判成穿实体、衬套装进轴承会被判成装不进——可轴承天生就该有内孔。
-    if (shape === 'bearing' && hole === undefined && finiteNumber(dims[1]) && dims[1] > 0) {
+    // 无论通过 patch 改 dims 还是改 params 驱动 dims[1]，hole 都必须随 dims[1] 同步重算，
+    // 不能沿用上一版残留的旧 hole 值。
+    if (shape === 'bearing' && finiteNumber(dims[1]) && dims[1] > 0) {
       hole = round2(Math.min(dims[1], dims[0] * 0.85))
     }
     // 螺母和垫圈的天生内孔同理，只是它们一直没被记进 hole。
@@ -3014,6 +3042,17 @@ export function applyEdits(previous, request, options) {
       // 手写了 at 就不再是「自动排布」的件了：不清这个标记，下一版会把它算回原位。
       if (key === 'at') delete target.auto
       target[key] = value
+    }
+    // 轴承 / 垫圈 / 螺母 / 圆环的内孔由 dims（或 nut 的 spec/metric）派生；
+    // 局部 patch 改了尺寸但没显式传 hole 时清掉旧派生 hole，让 normalize 按新尺寸重算。
+    const effectiveShape = typeof body.shape === 'string' ? body.shape : target.shape
+    if (!('hole' in body)) {
+      if (
+        ('dims' in body && (effectiveShape === 'bearing' || effectiveShape === 'washer' || effectiveShape === 'nut' || effectiveShape === 'torus'))
+        || (('spec' in body || 'metric' in body) && effectiveShape === 'nut')
+      ) {
+        delete target.hole
+      }
     }
     // 整件替换：新写的 expr 由 normalize 那边补，旧的不要留。
     target.id = id
@@ -8545,7 +8584,10 @@ export function mechText(mech, parts) {
     return `啮合 ${name(a)}×${name(b)}${value ? ` i ${value}` : ''}${mech.auto ? '（自动）' : ''}`
   }
   if (mech.kind === 'rack') return `齿条 ${name(a)}×${name(b)}`
-  return `蜗杆 ${name(a)}×${name(b)}`
+  if (mech.kind === 'worm') return `蜗杆 ${name(a)}×${name(b)}`
+  if (mech.kind === 'coaxial') return `同轴 ${name(a)}×${name(b)}`
+  if (mech.kind === 'bevel') return `锥齿轮 ${name(a)}×${name(b)}`
+  return `${mech.kind || '未知传动'} ${name(a)}×${name(b)}`
 }
 
 // ---------------------------------------------------------------------------

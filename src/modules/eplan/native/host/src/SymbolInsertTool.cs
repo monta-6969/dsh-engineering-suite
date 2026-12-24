@@ -27,6 +27,9 @@ namespace EplanMcpHost
                 throw new HostException("BAD_ARGUMENT", "缺少符号名（symbol），例如 FA3。可以先用 symbols 查询。");
 
             Page page = Context.FindPage(pageName, args["project"].AsString(null));
+            // C-12：写保护在这里，不在 Context.FindPage/Resolve 里（读工具要能用只读项目）。
+            // dryRun 不落盘，不拦。
+            if (!dryRun) Context.RequireWritable(page.Project);
             PointD at = Context.Point(args["at"], "at");
 
             SymbolLibrary library;
@@ -142,20 +145,58 @@ namespace EplanMcpHost
             JsonValue created = Describe(placement);
             result.Set("object", created);
 
-            // 记一笔，好在事后撤回：按页名 + 对象名定位，回退时把它删掉。
-            // 名字必须用 EPLAN 生成的那个（=+-Q1 这种），deviceTag 可能为空或重复。
-            string createdName = created == null ? null : created["name"].AsString(null);
-            if (!string.IsNullOrEmpty(createdName))
+            // 记一笔，好在事后撤回。
+            //
+            // C-13：不再只按 Function.Name 定位（先有同名 -K1 时会删掉别人的对象、
+            // 无名字的占位符全撞车、relabel 后找不到或误删后来改成该名字的对象）。
+            // 改成记录稳定的 ObjectIdentifier（EPLAN 的 Int64 ToString），外加
+            // 类型 / 符号名 / 名称 / 位置指纹；回退时按 id 精确找，并校验类型/符号。
+            // 名称和位置允许变化（relabel / move 后仍是同一个对象）。
+            //
+            // page_create 新建页时给子节点传 __journal=false：整页由 page_create 的
+            // delete_page 一次撤回，子节点不再各自留 remove_object（避免重复子记录）。
+            bool journal = args["__journal"].AsBool(true);
+            if (journal)
             {
+                string createdId = created == null ? null : created["objectId"].AsString(null);
+                string createdName = created == null ? null : created["name"].AsString(null);
+
                 JsonValue undo = JsonValue.NewObject();
                 undo.Set("kind", "remove_object");
-                undo.Set("name", createdName);
-                OpJournal.Append("symbol_insert", page.Project.ProjectName, page.Name, undo, true, null);
-            }
-            else
-            {
-                OpJournal.Append("symbol_insert", page.Project.ProjectName, page.Name, null, false,
-                    "插入的对象没有可用于定位的名字，无法自动回退。");
+                if (!string.IsNullOrEmpty(createdId)) undo.Set("objectId", createdId);
+                if (!string.IsNullOrEmpty(createdName)) undo.Set("name", createdName);
+                undo.Set("type", placement.GetType().Name);
+                // 指纹里的符号名要和回退时 CandidateFromPlacement 读到的同源：
+                // 都取 SymbolReference.SymbolVariant.SymbolName（不是另一个 Symbol.Name）。
+                // 读不到就不写，回退时该项不做强制校验，避免误判 FingerprintMismatch。
+                try
+                {
+                    SymbolReference createdReference = placement as SymbolReference;
+                    if (createdReference != null)
+                    {
+                        SymbolVariant createdVariant = createdReference.SymbolVariant;
+                        if (createdVariant != null && !string.IsNullOrEmpty(createdVariant.SymbolName))
+                            undo.Set("symbol", createdVariant.SymbolName);
+                    }
+                }
+                catch { }
+                undo.Set("variant", JsonValue.NewNumber(variantNr));
+                try
+                {
+                    PointD location = placement.Location;
+                    undo.Set("location", Context.PointJson(location));
+                }
+                catch { }
+
+                if (!string.IsNullOrEmpty(createdId))
+                {
+                    OpJournal.Append("symbol_insert", page.Project.ProjectName, page.Name, undo, true, null);
+                }
+                else
+                {
+                    OpJournal.Append("symbol_insert", page.Project.ProjectName, page.Name, undo, false,
+                        "插入的对象读不到稳定的 ObjectIdentifier，无法安全自动回退。");
+                }
             }
 
             return result;

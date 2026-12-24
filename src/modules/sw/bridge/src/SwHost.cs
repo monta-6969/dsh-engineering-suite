@@ -223,6 +223,7 @@ namespace SwMcp
         /// 免得一个拼错的环境变量悄悄把后门重新打开。</summary>
         static bool AllowActiveObject()
         {
+            if (BackgroundDesktop.Enabled) return false;
             return string.Equals(
                 System.Environment.GetEnvironmentVariable("SW_MCP_ALLOW_ACTIVE_OBJECT"), "1",
                 StringComparison.Ordinal);

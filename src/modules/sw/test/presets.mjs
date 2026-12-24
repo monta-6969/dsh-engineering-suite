@@ -13,8 +13,16 @@ import { fileURLToPath } from 'node:url'
 import { resolveMcpConfig } from '../preset/sw-mcp-link.js'
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..')
-const patchPath = join(repo, 'cordis.patch.yml')
-const text = readFileSync(patchPath, 'utf8')
+// 2.0 起生效的是仓库根的 cordis.patch.yml（包 "." 入口 / cordis.patch.yml 导出），
+// 它同时承载 freecad 预设；src/modules/sw/cordis.patch.yml 是 1.x 的旧副本
+// （仍写着 dsh-sw-preset/... 与已删除的 bili-bypass）。旧测试读模块内副本
+// → 断言的是从未挂载的清单。这里读根清单，并只切出两个 SW 预设做本文件断言；
+// 根清单里的 freecad 行归 freecad 测试/owner。
+const repoRoot = join(repo, '..', '..', '..')
+const fullText = readFileSync(join(repoRoot, 'cordis.patch.yml'), 'utf8')
+const swBlocks = fullText.split(/(?=^\s{4}- id: preset-)/m).slice(1)
+  .filter((block) => /^\s{4}- id: preset-sw-(model|assembly)\b/m.test(block))
+const text = swBlocks.join('\n')
 
 let passed = 0
 const failures = []
@@ -77,16 +85,20 @@ check('建模预设 config.id 是 sw-native', model?.configId === 'sw-native', m
 check('装配预设 config.id 是 sw-assembly', assembly?.configId === 'sw-assembly', assembly?.configId)
 check('建模预设显示名是 sw建模自动化', model?.name === 'sw建模自动化', model?.name)
 check('装配预设显示名是 sw装配体自动化', assembly?.name === 'sw装配体自动化', assembly?.name)
-check('order 分别是 6 / 7', model?.order === 6 && assembly?.order === 7, [model?.order, assembly?.order])
+// 根清单里 freecad-draft 占 6，SW 建模/装配是 7 / 8（PTC 删除后编号前移）。
+check('order 分别是 7 / 8', model?.order === 7 && assembly?.order === 8, [model?.order, assembly?.order])
 check('没有重名预设', new Set(presets.map((p) => p.name)).size === presets.length, presets.map((p) => p.name))
 check('旧 sw-ptc 预设行已删除', !byRow['preset-sw-ptc'], Object.keys(byRow))
 check('清单里不再有 sw-ptc 的 config.id', !/^\s{8}id:\s*sw-ptc\s*$/m.test(text), 'found "id: sw-ptc"')
 check('没有验收子代理预设', !byRow['preset-sw-review'], Object.keys(byRow))
 
-// 插件文件必须真实存在（本地 link 包的路径写错时，mount 才会报错，太晚）
-const localPlugins = presets.flatMap((p) => p.plugins).filter((name) => name.startsWith('dsh-sw-preset/'))
+// 插件文件必须真实存在（本地包 specifier 的路径写错时，mount 才会报错，太晚）。
+// 2.0.0 的 specifier 是 `dsh-engineering-suite/modules/sw/preset/<file>`（旧
+// `dsh-sw-preset/...` 是 1.x 的包名）。
+const PRESET_PREFIX = 'dsh-engineering-suite/modules/sw/preset/'
+const localPlugins = presets.flatMap((p) => p.plugins).filter((name) => name.startsWith(PRESET_PREFIX))
 check('每个本地插件都指向存在的文件',
-  localPlugins.length > 0 && localPlugins.every((name) => existsSync(join(repo, name.slice('dsh-sw-preset/'.length)))),
+  localPlugins.length > 0 && localPlugins.every((name) => existsSync(join(repo, 'preset', name.slice(PRESET_PREFIX.length)))),
   localPlugins)
 
 check('两个预设的插件行数一致', model?.plugins.length > 0 && model?.plugins.length === assembly?.plugins.length,
@@ -100,7 +112,9 @@ for (const [label, preset] of [['建模', model], ['装配', assembly]]) {
 check('清单里不再引用 PTC 执行器', !/dsh-tool-executor-ptc/.test(text), 'tool-executor-ptc still referenced')
 
 // 本地插件的 config.preset 必须和它所在预设的 config.id 一致，否则 apply 里被静默跳过。
-const blocks = text.split(/(?=^\s{4}- id: preset-)/m).slice(1)
+// text 现在以第一个 SW 预设开头：零宽 lookahead 在 index 0 不产生分割，
+// 旧 `.slice(1)` 会把建模预设丢掉（误报只切出 1 段）。按非空块过滤。
+const blocks = text.split(/(?=^\s{4}- id: preset-)/m).filter((block) => block.trim().length > 0)
 check('按预设切出 2 段', blocks.length === 2, blocks.length)
 for (const block of blocks) {
   const rowId = block.match(/- id: (preset-[\w-]+)/)?.[1]
@@ -109,11 +123,9 @@ for (const block of blocks) {
   check(`${rowId}: 每个 preset 配置都指向自己的 id`,
     cfgs.length > 0 && cfgs.every((value) => value === configId), { configId, cfgs })
 }
-const bypassSrc = readFileSync(join(repo, 'preset', 'bili-bypass.js'), 'utf8')
-check('bili-bypass 的目标预设与清单 id 一致', /TARGET_PRESET = 'sw-native'/.test(bypassSrc),
-  bypassSrc.match(/TARGET_PRESET = '[^']+'/)?.[0])
-check('bili-bypass 的 PRESET_IDS 覆盖两个预设',
-  /PRESET_IDS = \['sw-native', 'sw-assembly'\]/.test(bypassSrc), bypassSrc.match(/PRESET_IDS = \[[^\]]+\]/)?.[0])
+// bili-bypass.js 在 2.0 包精简时已删除（不再随包分发，也不在清单里）；旧测试
+// 仍 readFileSync 它 → ENOENT 在打印前崩溃。改为断言「清单不再引用这个已删插件」。
+check('已删除的 bili-bypass 不再出现在清单里', !/bili-bypass/.test(text), text.match(/bili-bypass[^\n]*/g))
 
 // ── 人设正文：按 YAML 块标量规则取出每一段（和 prompt.mjs 同一套规则）。
 function readBlockScalars(source) {
@@ -153,15 +165,18 @@ check('装配人设写清 mates 复核', /action="mates"/.test(personas[1] ?? ''
 
 // 新会话默认走共享 broker；否则多会话又退回各自直连、在途作业无法复用。
 // 2026-11-28 起这组 env 不在 patch 文本里，而在 sw-mcp-link.js 算出的挂载参数里 —— 断言那边。
-const { config: mcpConfig, exists: serverExists } = resolveMcpConfig(join(repo, 'preset'))
+// 传 clean env：测试 runner 为保证离线会把 SW_MCP_BROKER_ENSURE 设为 0，而
+// resolveMcpConfig 尊重显式 env。这里要验的是「不设任何覆盖时的默认值」。
+const { config: mcpConfig, exists: serverExists } = resolveMcpConfig(join(repo, 'preset'), {})
 check('mcp-sw 默认走共享 broker', mcpConfig.env.SW_MCP_BROKER === '1' && mcpConfig.env.SW_MCP_BROKER_ENSURE === '1',
   { env: mcpConfig.env })
-check('mcp-sw 由 sw-mcp-link.js 挂载，两个预设都是', (text.match(/name: 'dsh-sw-preset\/preset\/sw-mcp-link\.js'/g) ?? []).length === 2,
-  'patch 里应有且只有两行 sw-mcp-link.js')
+check('两个 SW 预设都使用独立后台实例',
+  (text.match(/name: 'dsh-engineering-suite\/modules\/sw\/preset\/sw-background\.js'/g) ?? []).length === 2,
+  'patch 里应有且只有两行 sw-background.js')
 check('sw-mcp-link.js 算出的 server.mjs 真实存在', serverExists, mcpConfig.args)
 // 以前 patch 里写死了 C:\Users\…\插件\…\server.mjs，项目目录一改名服务端就起不来。
 // 从此 patch 文本里不允许任何本机绝对路径。
-check('cordis.patch.yml 不含本机绝对路径', !/[A-Za-z]:\\(Users|Program Files)/.test(text), text.match(/[A-Za-z]:\\(Users|Program Files)[^\n]*/g))
+check('cordis.patch.yml 不含本机绝对路径', !/[A-Za-z]:\\(Users|Program Files)/.test(fullText), fullText.match(/[A-Za-z]:\\(Users|Program Files)[^\n]*/g))
 
 console.log(`\n${passed} passed, ${failures.length} failed`)
 if (failures.length > 0) process.exitCode = 1

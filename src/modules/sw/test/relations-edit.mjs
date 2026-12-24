@@ -168,15 +168,17 @@ try {
   const work = mkdtempSync(join(tmpdir(), 'sw-mcp-relations-edit-'))
   const dataDir = join(work, 'data')
   mkdirSync(dataDir, { recursive: true })
-  const session = openSession({ env: { ...process.env, SW_MCP_DATA: dataDir } })
+  // 2.0.0：relations / dimensions 从 inspect 拆到核心工具 constraints；inspect
+  // 只剩 model/faces/bodies/sketch/figure/measure。旧断言找 inspect → 4 项误红。
+  const session = openSession({ env: { ...process.env, SW_MCP_DATA: dataDir, SW_MCP_BROKER: '0' } })
   await session.start()
   try {
     const listed = await session.call('tools/list', {})
     const tools = Array.isArray(listed?.tools) ? listed.tools : []
-    const inspect = tools.find((tool) => tool.name === 'inspect')
-    const schema = inspect?.inputSchema ?? {}
+    const constraints = tools.find((tool) => tool.name === 'constraints')
+    const schema = constraints?.inputSchema ?? {}
     const properties = schema.properties ?? {}
-    check('inspect 工具声明了 relations 与 dimensions 动作',
+    check('constraints 工具声明了 relations 与 dimensions 动作',
       String(properties.action?.description ?? '').length > 0
       && JSON.stringify(properties.action).includes('relations')
       && JSON.stringify(properties.action).includes('dimensions'),
@@ -189,18 +191,18 @@ try {
       JSON.stringify(properties.dimensionAction?.enum ?? []) === JSON.stringify(
         ['list', 'add', 'edit', 'remove'],
       ), properties.dimensionAction?.enum)
-    check('inspect 的动作带 designId（多文档不再靠「当前文档」）',
+    check('constraints 的动作带 designId（多文档不再靠「当前文档」）',
       Object.prototype.hasOwnProperty.call(properties, 'designId'), Object.keys(properties).slice(0, 12))
 
     // 走一遍真实工具调用：同样的规矩 —— 诚实报错，或明确报出读的是哪个文档。
-    const viaTool = await session.tool('inspect', { action: 'relations', relationAction: 'list', designId: 'no-such-document' })
+    const viaTool = await session.tool('constraints', { action: 'relations', relationAction: 'list', designId: 'no-such-document' })
     const code = viaTool?.extra?.error?.code ?? viaTool?.error?.code
     const toolFailedHonestly = viaTool?.status === 'failed'
-      && /^(not-running|NO_ACTIVE_DOC|NO_DOCUMENT|NO_SKETCH|SW_NOT_RUNNING|INSTANCE_NOT_BOUND)$/i.test(String(code))
+      && /^(not-running|NO_ACTIVE_DOC|NO_DOCUMENT|NO_SKETCH|SW_NOT_RUNNING|INSTANCE_NOT_BOUND|DOC_NOT_OPEN|DESIGN_ID_REQUIRED)$/i.test(String(code))
     const toolNamesDocument = viaTool?.status !== 'failed'
       && Boolean(viaTool?.changes?.document?.title || viaTool?.changes?.document?.path)
-    check('inspect action=relations：诚实报错，或明确报出读的是哪个文档',
-      toolFailedHonestly || toolNamesDocument, { code, status: viaTool?.status })
+    check('constraints action=relations：诚实报错，或明确报出读的是哪个文档',
+      toolFailedHonestly || toolNamesDocument, { code, status: viaTool?.status, summary: viaTool?.summary })
   } finally {
     session.close()
     rmSync(work, { recursive: true, force: true })

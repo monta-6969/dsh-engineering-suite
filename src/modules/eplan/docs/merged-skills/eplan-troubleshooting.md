@@ -15,7 +15,7 @@ description: EPLAN 工具报错、调用卡住、画出来不对时的排查步�
 | `HOST_NOT_INSTALLED` | 引导脚本没装 | 需要重跑安装流程，找维护者，不要自己乱试 |
 | `NO_PROJECT` | EPLAN 里没开项目 | `workspace(action="open_project")` 指定项目名 |
 | `PROJECT_NOT_OPEN` | 指定的项目没打开 | 先 `workspace(action="open_project")`，`project` 参数只认已打开的项目 |
-| `PROJECT_READONLY` | 项目只读 | 换项目，或请用户取消只读 |
+| `PROJECT_READONLY` | 项目只读，只有写操作被拒（读/校验/导出与 dryRun 仍可用） | 换项目、请用户取消只读，或只做查看/校验/导出 |
 | `PAGE_NOT_FOUND` | 页名不对 | `workspace(action="list_pages")` 列出现有页名再填 |
 | `PAGE_EXISTS` | 页已存在 | 换页号，`page_create` 不会覆盖 |
 | `BAD_PAGE_NAME` | 页名格式错 | 改写成 `=高层功能+安装位置/页号` |

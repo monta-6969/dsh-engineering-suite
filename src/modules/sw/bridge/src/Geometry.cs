@@ -578,40 +578,57 @@ namespace SwMcp
             if (faces == null) return list;
             for (int i = 0; i < faces.Length; i++)
             {
-                IFace2 face = (IFace2)faces.GetValue(i);
-                ISurface surf = (ISurface)face.GetSurface();
+                IFace2 face = faces.GetValue(i) as IFace2;
+                if (face == null) continue;
+                ISurface surf = face.GetSurface() as ISurface;
                 if (surf == null) continue;
 
                 if (surf.IsPlane())
                 {
-                    double[] pp = (double[])surf.PlaneParams;
-                    if (pp == null) continue;
+                    double[] pp = surf.PlaneParams as double[];
+                    if (pp == null || pp.Length < 6) continue;
                     list.Add(Json.Dict(
                         "kind", "plane",
-                        "normal", Json.List(R(pp[0]), R(pp[1]), R(pp[2])),
-                        "point", Json.List(R(pp[3]), R(pp[4]), R(pp[5]))));
+                        "normal", Json.List(pp[0], pp[1], pp[2]),
+                        "point", Json.List(Mm(pp[3]), Mm(pp[4]), Mm(pp[5]))));
                 }
-                else
+                // Non-planar does not imply cylindrical. A cone can yield seven
+                // zeroes from CylinderParams instead of null.
+                else if (surf.IsCylinder())
                 {
-                    double[] cp = (double[])surf.CylinderParams;
-                    if (cp == null) continue;
+                    double[] cp = surf.CylinderParams as double[];
+                    if (cp == null || cp.Length < 7) continue;
+                    double radius = Mm(cp[6]);
+                    double x = Mm(cp[0]), y = Mm(cp[1]), z = Mm(cp[2]);
+                    if (!Finite(radius) || radius <= 0 || !Finite(x) || !Finite(y) || !Finite(z)) continue;
+
+                    // Direction is dimensionless. The coaxial projection below
+                    // needs a unit vector at full precision, even for tilted axes.
+                    double dx = cp[3], dy = cp[4], dz = cp[5];
+                    double length = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+                    if (!Finite(length) || length < 1e-12) continue;
                     list.Add(Json.Dict(
                         "kind", "cylinder",
-                        "axisPoint", Json.List(R(cp[0]), R(cp[1]), R(cp[2])),
-                        "axisDir", Json.List(R(cp[3]), R(cp[4]), R(cp[5])),
-                        "radius", R(cp[6])));
+                        "axisPoint", Json.List(x, y, z),
+                        "axisDir", Json.List(dx / length, dy / length, dz / length),
+                        "radius", radius));
                 }
             }
             return list;
         }
 
-        static double R(double meters)
+        static bool Finite(double value)
+        {
+            return !double.IsNaN(value) && !double.IsInfinity(value);
+        }
+
+        static double Mm(double meters)
         {
             return Math.Round(meters * 1000.0, 4);
         }
 
-        /// <summary>Distinct cylindrical holes, merged from coaxial half-cylinders.
-        /// A through hole shows up as one or two coaxial cylinder faces.</summary>
+        /// <summary>Legacy snapshot "holes" includes external cylinders too.
+        /// Use measure kind="holes" to classify by material side.</summary>
         public static List<object> Holes(IBody2 body)
         {
             List<object> holes = new List<object>();
@@ -632,9 +649,11 @@ namespace SwMcp
                     Dictionary<string, object> h = Json.Obj(e);
                     if (Math.Abs(Json.ToDouble(h["diameter"], 0) - radius * 2) > 0.02) continue;
                     ArrayList hd = Json.Arr(h["axisDir"]);
-                    if (Math.Abs(Json.ToDouble(hd[0], 0) - dx) > 1e-3) continue;
-                    if (Math.Abs(Json.ToDouble(hd[1], 0) - dy) > 1e-3) continue;
-                    if (Math.Abs(Json.ToDouble(hd[2], 0) - dz) > 1e-3) continue;
+                    // Preserve the former 1e-3 tolerance on components scaled by 1000.
+                    const double dirTol = 1e-6;
+                    if (Math.Abs(Json.ToDouble(hd[0], 0) - dx) > dirTol) continue;
+                    if (Math.Abs(Json.ToDouble(hd[1], 0) - dy) > dirTol) continue;
+                    if (Math.Abs(Json.ToDouble(hd[2], 0) - dz) > dirTol) continue;
                     ArrayList hp = Json.Arr(h["axisPoint"]);
                     // coaxial: the offset between axis points has no component
                     // perpendicular to the axis

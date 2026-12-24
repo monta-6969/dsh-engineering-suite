@@ -143,5 +143,7 @@ console.log(`${L}${passed} passed, ${failures.length} failed`)
 if (failures.length) {
   console.log(`${L}failures:`)
   for (const f of failures) console.log(`  FAIL  ${f}`)
-  process.exit(1)
 }
+// 8/0 之后进程仍被 server/broker 留下的句柄挂住（旧版靠外部 90s 超时才结束，
+// 结果被记成 TIMEOUT）。断言已跑完：明确按结果退出，绝不把退出码交给残留句柄。
+process.exit(failures.length ? 1 : 0)

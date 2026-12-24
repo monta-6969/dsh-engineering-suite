@@ -24,7 +24,7 @@
 //   - assemble 不带 designId → 请求体必须**不含** designId 字段（向后兼容，别传 undefined）
 //   - 装配体建档必须仍是「一个可回收的建档」：sessionId 照样带上（SESSION_SCOPED_OPS）
 //   - 源码级：Assembly.cs 的 title 读取必须排在 SaveAs3 之后（C# 桩无法在 CI 里跑）
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -161,7 +161,7 @@ function readOps(ctx) {
 
 const assembleArgs = {
   components: [{ path: 'D:\\fake\\part-a.SLDPRT', x: 0, y: 0, z: 0 }],
-  outputPath: 'D:\\fake\\drawer-asm.SLDASM',
+  outputPath: join(root, '原型', 'Z1-1A-原生', 'drawer-asm.SLDASM'),
 }
 
 /**
@@ -197,6 +197,7 @@ async function activateAssembly(ctx) {
     check('designId 是调用方传的那个值（没被改名/加前缀）',
       newOps[0]?.args?.designId === designId && !String(newOps[0]?.args?.designId).startsWith('created:'),
       newOps[0]?.args?.designId)
+    check('装配已创建新的中文多级父目录', existsSync(join(root, '原型', 'Z1-1A-原生')))
     check('存盘路径照旧传下去', newOps[0]?.args?.path === assembleArgs.outputPath, newOps[0]?.args?.path)
     // 建档请求仍要走会话级注入（SESSION_SCOPED_OPS 里有 assemblyNew）。
     check('assemblyNew 仍带本会话 sessionId',

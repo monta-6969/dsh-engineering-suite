@@ -139,6 +139,8 @@ function localFacts() {
 const BRIEF_TOOL = 'mcp__eplan__workspace'
 /** PTC 根下唯一可直接调用的条目；它出现就等于「本作用域用的是 PTC 根」。 */
 const RUN_CODE_TOOL = 'run_code'
+const PTC_ROOT_REASON =
+  '插件没能探测：本预设的根注册表是 PTC（只有 run_code 可直接调用），MCP 工具只在程序里可见，注册表里查不到不等于没挂上。直接调 workspace({action:"brief"}) 即可。'
 const BRIEF_TIMEOUT_MS = 15000
 const BRIEF_CALL_ID = 'eplan-bootstrap-brief'
 // 会话刚开时 MCP 客户端常常比第一步慢几百毫秒到几秒：注册表里暂时没有工具 ≠ 没挂上。
@@ -223,6 +225,19 @@ async function runtimeFacts(tools, { agent, mountWaitMs = MOUNT_WAIT_MS } = {}) 
       reason: `插件没能探测：读工具注册表时抛错（${reasonOf(error)}）。这不代表 EPLAN 没就绪。`,
     }
   }
+  // 2026 审计 C-17.6：PTC 根下 BRIEF_TOOL 永远查不到，以前还要空等 MOUNT_WAIT_MS=5000
+  // 才去检查 run_code。先查 run_code：它出现就说明是 PTC 根，立刻报「未探测」（ready:null），
+  // 不白等这 5 秒；原生根仍按老路径等 MCP 客户端挂上来。
+  const isPtcRoot = () => {
+    try {
+      return get(RUN_CODE_TOOL) !== undefined
+    } catch {
+      return false
+    }
+  }
+  if ((definition === undefined || definition === null) && isPtcRoot()) {
+    return { ready: null, reason: PTC_ROOT_REASON }
+  }
   for (let waited = 0; (definition === undefined || definition === null) && waited < mountWaitMs; waited += MOUNT_POLL_MS) {
     await sleep(MOUNT_POLL_MS)
     try {
@@ -234,18 +249,8 @@ async function runtimeFacts(tools, { agent, mountWaitMs = MOUNT_WAIT_MS } = {}) 
   if (definition === undefined || definition === null) {
     // PTC 根下只有 run_code 是直接可调条目，MCP 绑定只在程序里可见：
     // 查不到 ≠ 没挂上，报「未探测」，把判断交给模型那一次真实调用。
-    let ptcRoot = false
-    try {
-      ptcRoot = get(RUN_CODE_TOOL) !== undefined
-    } catch {
-      ptcRoot = false
-    }
-    if (ptcRoot) {
-      return {
-        ready: null,
-        reason:
-          '插件没能探测：本预设的根注册表是 PTC（只有 run_code 可直接调用），MCP 工具只在程序里可见，注册表里查不到不等于没挂上。直接调 workspace({action:"brief"}) 即可。',
-      }
+    if (isPtcRoot()) {
+      return { ready: null, reason: PTC_ROOT_REASON }
     }
     return {
       ready: false,

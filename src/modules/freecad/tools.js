@@ -14,6 +14,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { commitFile } from '../../shared/workflow/file-commit.mjs'
 import {
   adoptChildBoards,
   adoptLegacyBoard,
@@ -23,6 +24,7 @@ import {
   cameraOf,
   describeView,
   digestText,
+  DRAFT_FILE_FORMAT,
   draftSlug,
   ensureDirs,
   boardPaths,
@@ -43,6 +45,8 @@ import {
   decodeMeshFile,
   inspectBoard,
   LEVEL_LABEL,
+  linkReport,
+  mechsOf,
   normalize,
   roleFilterOf,
   ROLE_KEYS,
@@ -438,6 +442,24 @@ function errorValue(error) {
   return { ok: false, error }
 }
 
+// DSH 在 render 前校验完整返回值。只转换输出副本，将嵌套的 -0 变为 0，省略 undefined 可选项。
+function withJsonOutput(execute) {
+  return async (args, exec) => {
+    const value = await execute(args, exec)
+    try {
+      return JSON.parse(JSON.stringify(value, (key, item) => {
+        // 非有限数不能静默变成 null 冒充几何数据。
+        if (typeof item === 'number' && !Number.isFinite(item)) {
+          throw new TypeError(`字段 ${key} 为非有限数 ${item}`)
+        }
+        return item
+      }))
+    } catch (error) {
+      return errorValue({ code: 'DRAFT_OUTPUT', message: `输出无法表示为 JSON：${error.message}` })
+    }
+  }
+}
+
 function textValue(value) {
   if (!value || value.ok !== false) return []
   const error = value.error || {}
@@ -573,6 +595,7 @@ const DRAFT_DESCRIPTION = [
 ].join('')
 
 const EXPORT_DESCRIPTION = [
+  '要分支草稿，用 format:"draftboard"，board 给源 .draftboard 路径，dir 给目标目录，name 给新板文件名。省略 format 时也可用 .draftboard 后缀指定分支。完整保留原版本与全部状态，只创建新文件。后续用返回的 file 作 board。',
   '把这块草稿导出成别的软件能打开的文件。**格式按用途选**：',
   'step（默认）= 装配树 + 逐件产品 + 逐件颜色 + AP242 精确 BREP 实体，SolidWorks / NX / Creo 当实体直接读；',
   'obj = 按件分段 + 材质色（会同时写一个 .mtl，少了它打开就是一片默认灰），网格编辑器和大多数 DCC 都认；',
@@ -584,13 +607,13 @@ const EXPORT_DESCRIPTION = [
   '但导入后**没有特征树**（没有「拉伸1」「倒角1」）。要改尺寸回草稿改：草稿才是源，导出的文件是快照。',
   '**要 SW 装配体就加 solidworks:true**：STEP 导完后顺手导进正在运行的 SolidWorks，读回构件数/实体数，存成原生 .sldasm（零件落在同目录）。',
   'SolidWorks 没开着时不报错，只回一句「没开着」——它不会替你启动 SolidWorks。',
-  '**所有格式共用同一份三角化**：同一次导出，STEP 和 OBJ 的三角面数是一样的，不会各算一套。',
+  '**几何格式共用同一份三角化**：同一次导出，STEP 和 OBJ 的三角面数是一样的，不会各算一套。',
   '位置已经烘进顶点（草稿坐标就是装配坐标），零件之间不会互相错位。',
   '导出是只读的，不改板、不加版本。落地在 drafts/exports/，路径会回在摘要里。',
 ].join('')
 
 const IMPORT_DESCRIPTION = [
-  '把一个 3D 文件读成草稿零件：STL / OBJ / GLB / glTF / 3MF / PLY 都认。',
+  '把一个 3D 文件读成草稿零件：STL / OBJ / GLB / glTF / 3MF / PLY 都认。读取 .draftboard 快照请用 draft_peek。',
   '**读进来的东西就是一件普通零件**（shape:"mesh"）：能摆、能贴、能进干涉检查、能再导出。',
   'dim_src 不给时按文件自己的单位当毫米；给了 scale 就整体缩放（比如 inch 的模型给 25.4）。',
   '**一件文件可以有很多件**（OBJ 的 o 段、GLB 的节点），每件各占一个零件位。',
@@ -602,10 +625,32 @@ const IMPORT_DESCRIPTION = [
 
 const PEEK_DESCRIPTION = [
   '读回草稿板的摘要（默认最新一版；给 rev 看历史版本）。不改变板。',
+  '传 ids 精确回读指定件的已解算几何、孔系、端口、原始连接、接头与传动副。旧工具模式也可在文件路径末尾加 #ids=零件1,零件2。',
   'show_image=true 附一张渲染图；用 view 换个视角（iso/front/side/top，或 custom + yaw/pitch），',
   '用 hide/show 指定这一张图上要藏起哪些分层（shell 壳 / fix 固定 / drive 传动 / act 执行）——',
   '适合核查「传动链是不是真的接上了」「只看执行机构长什么样」。',
 ].join('')
+
+// 保留快照中已解算的全部原值，不从描述反推，也不重新归一化。接头及自动识别的传动副单列。
+function peekDetails(board, ids) {
+  const invalid = message => errorValue({ code: 'DRAFT_INVALID', field: 'ids', message })
+  if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string' || !id.trim())) {
+    return invalid('ids 需要至少一个非空零件 ID。')
+  }
+  const selected = new Set(ids.map(id => id.trim()))
+  const byId = new Map(board.parts.map(part => [part.id, part]))
+  const missing = [...selected].filter(id => !byId.has(id))
+  if (missing.length) return invalid('该版本找不到零件 ' + missing.join('、'))
+  const matches = ref => typeof ref === 'string' && selected.has(ref.split('/', 1)[0])
+  const incident = link => matches(link.a) || matches(link.b)
+  return {
+    parts: [...selected].map(id => byId.get(id)),
+    links: (board.links || []).filter(incident),
+    joints: linkReport(board).links.filter(incident),
+    mechs: mechsOf(board).filter(incident),
+    ...(board.params ? { params: board.params } : {}),
+  }
+}
 
 const FEATURE_SCHEMA = {
   type: 'object',
@@ -915,7 +960,7 @@ const PORT_SCHEMA = {
 const BOARD_PARAM_SCHEMA = {
   type: 'string',
   description:
-    '要操作的草稿板会话键（形如 session-955caf9a-… 或自定义子板键 box1）；不给就是本对话自己的板。'
+    '要操作的草稿板会话键（形如 session-955caf9a-… 或自定义子板键 box1），或工作区 .draftboard 文件路径（相对或绝对，如 竹序-SW/reports/v2-z1.draftboard）；不给就是本对话自己的板。'
     + '用户右栏看的是另一块板时，系统提示词「用户正在右栏看…」会给出这个键，直接传进来即可跨会话读/改那块板；'
     + '多子代理并行画不同模块草稿时，各传独立 board 键并带 create:true 即可互不覆盖。',
 }
@@ -987,12 +1032,35 @@ export function apply(ctx, rawConfig) {
    * 没有会话身份（比如测试或脚本直接调）就落到 local 那间房。
    */
   const boardOf = async (exec, rawBoard) => {
-    await adoptLegacyBoard(root)
-    await adoptOrphans()
     const owner = ownerOf(exec)
     const selfId = owner.sessionId || ''
     const selfKey = boardKey(selfId)
     const raw = typeof rawBoard === 'string' ? rawBoard.trim() : ''
+    // 工作区 .draftboard 文件路径：带目录分隔符，或同名逻辑板不存在时，直接绑定到该磁盘文件。
+    // 裸文件名若与既有逻辑板重名，仍优先逻辑板；加 ./ 前缀可强制指向文件。
+    const isFile = /\.draftboard$/i.test(raw)
+      && (/[\\/]/.test(raw) || !existsSync(boardPaths(boardDirFor(root, raw)).current))
+    if (isFile) {
+      const workdir = !path.isAbsolute(raw) && exec?.agent && ctx.get?.('workingDirectory')
+      const cwd = workdir?.ensure ? await workdir.ensure(exec.agent) : process.cwd()
+      const sourceFile = path.resolve(cwd, raw)
+      const fileHash = createHash('sha256').update(sourceFile.toLowerCase()).digest('hex').slice(0, 10)
+      const baseSlug = draftSlug(path.basename(sourceFile, path.extname(sourceFile))) || 'file'
+      const fileKey = boardKey(`file-${baseSlug}-${fileHash}`)
+      return {
+        dir: boardDirFor(root, fileKey),
+        key: fileKey,
+        boardSessionId: selfId || fileKey,
+        raw,
+        isCross: false,
+        isFile: true,
+        sourceFile,
+        invalid: false,
+        owner,
+      }
+    }
+    await adoptLegacyBoard(root)
+    await adoptOrphans()
     if (!raw) {
       return {
         dir: boardDirFor(root, selfId),
@@ -1000,6 +1068,8 @@ export function apply(ctx, rawConfig) {
         boardSessionId: selfId,
         raw: '',
         isCross: false,
+        isFile: false,
+        sourceFile: null,
         invalid: false,
         owner,
       }
@@ -1020,9 +1090,79 @@ export function apply(ctx, rawConfig) {
       boardSessionId: isCross ? raw : selfId,
       raw,
       isCross,
+      isFile: false,
+      sourceFile: null,
       invalid,
       owner,
     }
+  }
+
+  /**
+   * 统一读取逻辑板或工作区 .draftboard 文件。
+   * - 只读场景（forWrite=false）：不往 boardDir 写任何影子文件；
+   * - 写入场景（forWrite=true）：为 .draftboard 挂上 workspaceFile + workspaceBinding，
+   *   让 commitBoard 原地原子回写（带 SHA-256 并发冲突保护）。
+   */
+  const loadTargetBoard = async (target, { wantedRev = 0, forWrite = false, snapshot = false } = {}) => {
+    if (target.invalid) {
+      return { ok: false, error: { code: 'DRAFT_INVALID', field: 'board', message: '请传有效的草稿板键或 .draftboard 文件路径。' } }
+    }
+    if (target.isFile) {
+      let bytes
+      try {
+        bytes = await fs.readFile(target.sourceFile)
+      } catch (err) {
+        if (err && err.code === 'ENOENT' && forWrite) {
+          return { ok: true, board: null, sourceFile: target.sourceFile }
+        }
+        return {
+          ok: false,
+          error: {
+            code: 'DRAFT_IO',
+            field: 'board',
+            message: `读不到 ${target.sourceFile}：${err && err.code === 'ENOENT' ? '文件不存在' : err instanceof Error ? err.message : String(err)}`,
+          },
+        }
+      }
+      let board
+      try {
+        board = JSON.parse(new TextDecoder('utf-8', { fatal: snapshot }).decode(bytes))
+      } catch (err) {
+        return {
+          ok: false,
+          error: { code: 'DRAFT_INVALID', field: 'board', message: `${target.sourceFile} 不是合法 JSON：${err instanceof Error ? err.message : String(err)}` },
+        }
+      }
+      if (board?.format !== DRAFT_FILE_FORMAT || board.kind !== 'draft-board'
+        || !Number.isInteger(board.rev) || !Array.isArray(board.parts) || !Array.isArray(board.links)) {
+        return {
+          ok: false,
+          error: { code: 'DRAFT_INVALID', field: 'board', message: `${target.sourceFile} 不是有效的 ${DRAFT_FILE_FORMAT} 草稿快照（需 rev、parts 和 links）。` },
+        }
+      }
+      const ids = new Set(board.parts.map((part) => part?.id))
+      if (ids.size !== board.parts.length || [...ids].some((id) => typeof id !== 'string' || !id.trim())) {
+        return {
+          ok: false,
+          error: { code: 'DRAFT_INVALID', field: 'parts', message: `${target.sourceFile} 的零件 ID 缺失或重复。` },
+        }
+      }
+      if (wantedRev && wantedRev !== board.rev) {
+        return {
+          ok: false,
+          error: { code: 'DRAFT_INVALID', field: 'rev', message: `文件快照只有 rev ${board.rev}，无法回看 rev ${wantedRev}。` },
+        }
+      }
+      if (forWrite) {
+        const owner = createHash('sha256').update(path.resolve(target.dir)).digest('hex')
+        const digest = createHash('sha256').update(bytes).digest('hex')
+        board.workspaceFile = target.sourceFile
+        board.workspaceBinding = { owner, file: target.sourceFile, digest, rev: board.rev }
+      }
+      return { ok: true, board, sourceFile: target.sourceFile, bytes: snapshot ? bytes : undefined }
+    }
+    const board = wantedRev ? await readRevision(target.dir, wantedRev) : await readBoard(target.dir)
+    return { ok: true, board, sourceFile: null }
   }
 
   /** 目标板的归属会话：跨会话写入时必须守住原板主，绝不能被调用方覆盖。 */
@@ -1209,7 +1349,8 @@ export function apply(ctx, rawConfig) {
     delete board.workspaceSave
     try {
       const cwd = workdir?.ensure && exec?.agent ? await workdir.ensure(exec.agent) : ''
-      board.workspaceSave = saveWorkspaceDraft({ board, previous, dir, cwd, slug })
+      const targetFile = target?.isFile ? target.sourceFile : undefined
+      board.workspaceSave = saveWorkspaceDraft({ board, previous, dir, cwd, slug, targetFile })
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err)
       board.workspaceSave = { status: 'failed', reason }
@@ -1390,13 +1531,14 @@ export function apply(ctx, rawConfig) {
       return blocks
     },
     presentationMeta(args, value) {
-      return {
-        rev: value && value.rev,
-        level: value && value.level,
-        count: value && value.count,
-        average: value && value.average,
-        title: value && value.title,
+      // Error and partial results omit summary fields. Keep only schema-valid JSON scalars.
+      const meta = {}
+      for (const key of ['rev', 'level', 'count', 'average']) {
+        const number = value?.[key]
+        if (Number.isFinite(number)) meta[key] = number === 0 ? 0 : number
       }
+      if (typeof value?.title === 'string') meta.title = value.title
+      return meta
     },
   }
 
@@ -1588,8 +1730,10 @@ export function apply(ctx, rawConfig) {
         const startedAt = Date.now()
         // 同一块板可能被主代理和几个子代理同时改：读—算—写整段串起来，别互相抹掉。
         return await withBoardLock(dir, async () => {
-        const previous = await readBoard(dir)
-        if (target.isCross && !previous && !(args && args.create === true)) return missingBoardError(target)
+        const loaded = await loadTargetBoard(target, { forWrite: true })
+        if (!loaded.ok) return errorValue(loaded.error)
+        const previous = loaded.board
+        if ((target.isCross || target.isFile) && !previous && !(args && args.create === true)) return missingBoardError(target)
         const edited = applyEdits(previous, args)
         if (!edited.ok) return errorValue(edited.error)
         if (edited.spec.parts.length === 0) {
@@ -1733,8 +1877,16 @@ export function apply(ctx, rawConfig) {
       type: 'object',
       additionalProperties: false,
       properties: {
-        rev: { type: 'number', description: '要回看的版本号；不给就是最新一版。' },
-        board: BOARD_PARAM_SCHEMA,
+        rev: { type: 'number', description: '要回看的版本号；不给就是最新一版。文件快照只有自身这一版。' },
+        ids: {
+          type: 'array', minItems: 1, items: { type: 'string', minLength: 1 },
+          description: '精确零件 ID 列表。按输入顺序回读完整零件字段和相关连接，替代整板文字摘要。只影响文字，图片仍按 view/hide/show 出图。',
+        },
+        board: {
+          ...BOARD_PARAM_SCHEMA,
+          description: BOARD_PARAM_SCHEMA.description
+            + '本工具还可只读打开 .draftboard 快照（绝对路径或相对会话工作目录，如 ./drafts/a.draftboard）。不会载入或切换会话板。',
+        },
         show_image: { type: 'boolean', description: '同时给一张渲染图（按下面 view/hide 的条件现算）。' },
         view: {
           type: 'string',
@@ -1763,6 +1915,12 @@ export function apply(ctx, rawConfig) {
           rev: { type: 'number' },
           level: { type: 'number' },
           count: { type: 'number' },
+          linkCount: { type: 'number', description: '原始 links 数量，独立于端口接头统计。' },
+          parts: { type: 'array', items: { type: 'object' } },
+          links: { type: 'array', items: { type: 'object' } },
+          joints: { type: 'array', items: { type: 'object' } },
+          mechs: { type: 'array', items: { type: 'object' } },
+          params: { type: 'object' },
           digest: { type: 'string' },
           view: { type: 'string' },
           hidden: { type: 'array', items: { type: 'string' } },
@@ -1773,7 +1931,7 @@ export function apply(ctx, rawConfig) {
       },
       render(args, value) {
         if (!value || value.ok === false) return textValue(value)
-        const text = value.empty ? '草稿板还是空的。' : String(value.digest || '')
+        const text = String(value.digest || (value.empty ? '草稿板还是空的。' : ''))
         const lines = [text]
         // 说清「这张图是哪来的」：不看这些字，模型会以为自己看到的是整块板。
         if (value.image && value.image.attachmentId) {
@@ -1788,17 +1946,19 @@ export function apply(ctx, rawConfig) {
     },
     isConcurrencySafe: () => true,
     timeoutMs: 15000,
-    async execute(args, exec) {
+    execute: withJsonOutput(async (args, exec) => {
       try {
-        const target = await boardOf(exec, args && args.board)
-        // 看**别人的**板：右栏是全局的，用户完全可能一边在 A 对话里看着 B 对话的板
-        // 一边问「这个机构怎么不动」。不给这个参数，模型只有两条路——
-        // 猜（拿自己那块空板当对方的板）或者问用户（他刚说「修复bug」，被追问三次就放弃了）。
-        // 真机上就是这么坏的：gaze 明明白白告诉模型「他在看 session-955caf9a」，
-        // 模型却回「我读不到那块板」——因为没有一个工具**收**这个 key。
-        const dir = target.dir
-        const wanted = args && Number.isInteger(args.rev) && args.rev > 0 ? args.rev : 0
-        const board = target.invalid ? null : wanted ? await readRevision(dir, wanted) : await readBoard(dir)
+        const wanted = Number.isInteger(args?.rev) && args.rev > 0 ? args.rev : 0
+        // 冷恢复的旧线程可能只有 board 字段。只在 peek 中解析文件选择器，绝不传给写工具。
+        const selector = typeof args?.board === 'string' && /^(.*\.draftboard)#ids=([^#]*)$/i.exec(args.board)
+        if (selector && args.ids !== undefined) {
+          return errorValue({ code: 'DRAFT_INVALID', field: 'ids', message: 'ids 和路径中的 #ids= 只用一种。' })
+        }
+        const ids = selector ? selector[2].split(',') : args?.ids
+        const target = await boardOf(exec, selector ? selector[1] : args?.board)
+        const loaded = await loadTargetBoard(target, { wantedRev: wanted })
+        if (!loaded.ok) return errorValue(loaded.error)
+        const board = loaded.board
         if (!board) {
           return {
             ok: true,
@@ -1806,8 +1966,15 @@ export function apply(ctx, rawConfig) {
             digest: wanted ? `还没有 rev ${wanted} 这一版。` : emptyBoardText(target, '草稿板还是空的。'),
           }
         }
-        const paths = boardPaths(dir)
-        const digest = digestText(board, paths)
+        const source = loaded.sourceFile
+        const paths = target.isFile ? undefined : boardPaths(target.dir)
+        const linkCount = Array.isArray(board.links) ? board.links.length : 0
+        const details = ids === undefined ? undefined : peekDetails(board, ids)
+        if (details?.ok === false) return details
+        const header = source ? `只读快照 ${source} · 连接 ${linkCount} 条（links）\n` : ''
+        const digest = header + (details
+          ? 'rev ' + board.rev + ' · 几何以已解算字段为准，desc 仅为备注。links 为原始连接，joints 为端口配对，mechs 为传动副。\n' + JSON.stringify(details)
+          : digestText(board, paths))
         const summary = summarize(board)
         const hidden = roleFilterOf({ hide: args && args.hide, show: args && args.show })
         const camera = cameraOf({ view: args && args.view, yaw: args && args.yaw, pitch: args && args.pitch })
@@ -1819,7 +1986,7 @@ export function apply(ctx, rawConfig) {
           if (attachments) {
             // 只有「默认视角 + 不藏层」才配复用磁盘上那张现成的 rev 图；
             // 只要动过视角或分层，就必须按条件现算——缓存里那张是另一回事。
-            const canReuse = !camera && hidden.size === 0
+            const canReuse = paths && !camera && hidden.size === 0
             let png
             if (canReuse) {
               try {
@@ -1846,7 +2013,7 @@ export function apply(ctx, rawConfig) {
             }
           }
         }
-        const value = { ok: true, rev: board.rev, level: summary.level, count: board.parts.length, digest }
+        const value = { ok: true, rev: board.rev, level: summary.level, count: board.parts.length, linkCount, digest, ...details }
         if (image) {
           value.image = image
           value.view = viewLabel
@@ -1858,7 +2025,7 @@ export function apply(ctx, rawConfig) {
       } catch (error) {
         return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
       }
-    },
+    }),
   })
 
   // ---- draft_design：把「要做什么」登记下来 ----------------------------------
@@ -1945,8 +2112,10 @@ export function apply(ctx, rawConfig) {
         const dir = target.dir
         const startedAt = Date.now()
         return await withBoardLock(dir, async () => {
-          const previous = await readBoard(dir)
-          if (target.isCross && !previous && !(args && args.create === true)) return missingBoardError(target)
+          const loaded = await loadTargetBoard(target, { forWrite: true })
+          if (!loaded.ok) return errorValue(loaded.error)
+          const previous = loaded.board
+          if ((target.isCross || target.isFile) && !previous && !(args && args.create === true)) return missingBoardError(target)
           const hasParts = previous && Array.isArray(previous.parts) && previous.parts.length > 0
           if (!hasParts && args && (args.approve || args.revoke)) {
             return errorValue({
@@ -2159,8 +2328,10 @@ export function apply(ctx, rawConfig) {
         const dir = target.dir
         const startedAt = Date.now()
         return await withBoardLock(dir, async () => {
-          const previous = await readBoard(dir)
-          if (target.isCross && !previous) return missingBoardError(target)
+          const loaded = await loadTargetBoard(target, { forWrite: true })
+          if (!loaded.ok) return errorValue(loaded.error)
+          const previous = loaded.board
+          if ((target.isCross || target.isFile) && !previous) return missingBoardError(target)
           if (!previous || !Array.isArray(previous.parts) || !previous.parts.length) {
             return errorValue({
               code: 'DRAFT_EMPTY',
@@ -2233,6 +2404,7 @@ export function apply(ctx, rawConfig) {
               // 这一段是**给主代理转述给子代理**的：只含它需要的，不含整块板。
               handoff: {
                 id: merged.order.id,
+                parts: merged.order.parts,
                 ...(target.isCross ? { board: target.key } : {}),
                 brief: merged.order.brief,
                 frame: merged.order.frame,
@@ -2363,8 +2535,10 @@ export function apply(ctx, rawConfig) {
         const dir = target.dir
         const startedAt = Date.now()
         return await withBoardLock(dir, async () => {
-          const previous = await readBoard(dir)
-          if (target.isCross && !previous) return missingBoardError(target)
+          const loaded = await loadTargetBoard(target, { forWrite: true })
+          if (!loaded.ok) return errorValue(loaded.error)
+          const previous = loaded.board
+          if ((target.isCross || target.isFile) && !previous) return missingBoardError(target)
           if (!previous) return errorValue({ code: 'DRAFT_EMPTY', message: emptyBoardText(target, '这块板还是空的：没有可合并的对象。') })
           const orderId = String((args && args.id) || '').trim()
           const orders = Array.isArray(previous.design && previous.design.orders) ? previous.design.orders : []
@@ -2553,7 +2727,9 @@ export function apply(ctx, rawConfig) {
     async execute(args, exec) {
       try {
         const target = await boardOf(exec, args && args.board)
-        const board = target.invalid ? null : await readBoard(target.dir)
+        const loaded = await loadTargetBoard(target)
+        if (!loaded.ok) return errorValue(loaded.error)
+        const board = loaded.board
         if (!board) return { ok: true, empty: true, text: emptyBoardText(target, '草稿板还是空的，没有可量的东西。') }
         const design = board.design || {}
         const task = (args && args.task) || (design.requirements && design.requirements.task) || ''
@@ -2657,6 +2833,7 @@ export function apply(ctx, rawConfig) {
       additionalProperties: false,
       required: ['parts'],
       properties: {
+        board: BOARD_PARAM_SCHEMA,
         keep: {
           type: 'array',
           items: { type: 'string' },
@@ -2702,13 +2879,17 @@ export function apply(ctx, rawConfig) {
     },
     isConcurrencySafe: () => false,
     timeoutMs: 20000,
-    async execute(args, exec) {
+    execute: withJsonOutput(async (args, exec) => {
       try {
-        const target = await boardOf(exec)
+        const target = await boardOf(exec, args && args.board)
+        if (target.invalid) return missingBoardError(target)
         const dir = target.dir
         const startedAt = Date.now()
         return await withBoardLock(dir, async () => {
-          const previous = await readBoard(dir)
+          const loaded = await loadTargetBoard(target, { forWrite: true })
+          if (!loaded.ok) return errorValue(loaded.error)
+          const previous = loaded.board
+          if ((target.isCross || target.isFile) && !previous) return missingBoardError(target)
           if (!previous) return errorValue({ code: 'DRAFT_EMPTY', message: '这块板还是空的，先用 draft 画出第一版。' })
           const request = { parts: args.parts, links: args.links, params: args.params, design: args.design }
           if (args.note !== undefined) request.note = args.note
@@ -2842,7 +3023,7 @@ export function apply(ctx, rawConfig) {
       } catch (error) {
         return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
       }
-    },
+    }),
   })
 
   // ---- draft_prompt：用户原话（不是要点）-------------------------------
@@ -3000,6 +3181,7 @@ export function apply(ctx, rawConfig) {
       type: 'object',
       additionalProperties: false,
       properties: {
+        board: BOARD_PARAM_SCHEMA,
         motor: { type: 'string', description: '动力源零件 id；不给就自动挑（名字里有「电机/马达/伺服」的 > 写了 spin 的 > 最大的圆柱件）。' },
         rpm: { type: 'number', description: '电机空载转速 rpm；不给用主动件上的 spin，再不给 3000。' },
         power: { type: 'number', description: '电机功率 W，用来估堵转转矩（默认 400）。给了 torque 就不看它。' },
@@ -3031,8 +3213,10 @@ export function apply(ctx, rawConfig) {
     timeoutMs: 15000,
     async execute(args, exec) {
       try {
-        const target = await boardOf(exec)
-        const board = await readBoard(target.dir)
+        const target = await boardOf(exec, args && args.board)
+        const loaded = await loadTargetBoard(target)
+        if (!loaded.ok) return errorValue(loaded.error)
+        const board = loaded.board
         if (!board) return { ok: true, text: '草稿板还是空的，没什么可动的。' }
         const report = inspectBoard(board)
         const sim = simulate(board, {
@@ -3155,9 +3339,9 @@ export function apply(ctx, rawConfig) {
     },
     isConcurrencySafe: () => true,
     timeoutMs: 8000,
-    async execute(args) {
+    execute: withJsonOutput(async (args) => {
       return { ok: true, text: catalogText(args && args.name) }
-    },
+    }),
   })
 
   ctx.tools.register({
@@ -3172,6 +3356,7 @@ export function apply(ctx, rawConfig) {
       type: 'object',
       additionalProperties: false,
       properties: {
+        board: BOARD_PARAM_SCHEMA,
         rev: { type: 'number', description: '检查哪一版；不给就是最新一版。' },
         code: {
           type: 'string',
@@ -3202,11 +3387,13 @@ export function apply(ctx, rawConfig) {
     },
     isConcurrencySafe: () => true,
     timeoutMs: 15000,
-    async execute(args, exec) {
+    execute: withJsonOutput(async (args, exec) => {
       try {
-        const target = await boardOf(exec)
+        const target = await boardOf(exec, args && args.board)
         const wanted = args && Number.isInteger(args.rev) && args.rev > 0 ? args.rev : 0
-        const board = wanted ? await readRevision(target.dir, wanted) : await readBoard(target.dir)
+        const loaded = await loadTargetBoard(target, { wantedRev: wanted })
+        if (!loaded.ok) return errorValue(loaded.error)
+        const board = loaded.board
         if (!board) return { ok: true, empty: true, text: '草稿板还是空的，没什么可查的。' }
         const report = inspectBoard(board)
         const only = args && typeof args.code === 'string' ? args.code : 'all'
@@ -3303,8 +3490,52 @@ export function apply(ctx, rawConfig) {
       } catch (error) {
         return errorValue({ code: 'DRAFT_IO', message: error instanceof Error ? error.message : String(error) })
       }
-    },
+    }),
   })
+
+  // 与几何导出分开。校验和落盘使用同一次读取，不重建快照，也不继承源板的写入绑定。
+  const branchSnapshot = async (args, exec) => {
+    const fail = (field, message) => errorValue({ code: 'DRAFT_EXPORT', field, message })
+    if (typeof args.board !== 'string' || !/\.draftboard$/i.test(args.board.trim())) {
+      return fail('board', '分支需要已有的 .draftboard 文件路径。')
+    }
+    const source = await boardOf(exec, args.board)
+    if (!source.isFile) return fail('board', '与逻辑板同名，请用 ./ 前缀明确指定源文件。')
+    if (args.solidworks) return fail('solidworks', 'solidworks:true 只跟 step 一起用。')
+    const name = typeof args.name === 'string' ? args.name.trim().replace(/\.draftboard$/i, '') : ''
+    if (!name || /[\\/:]|[. ]$/.test(name)) return fail('name', '请给新板文件名，目录另填 dir。')
+    const dir = (typeof args.dir === 'string' && args.dir.trim()) || 'drafts/exports'
+    const workdir = !path.isAbsolute(dir) && exec?.agent && ctx.get?.('workingDirectory')
+    const cwd = workdir?.ensure ? await workdir.ensure(exec.agent) : process.cwd()
+    const file = path.resolve(cwd, dir, name + '.draftboard')
+    if (file === source.sourceFile) return fail('name', '目标与源文件相同，拒绝覆盖 ' + file)
+
+    const loaded = await loadTargetBoard(source, { snapshot: true })
+    if (!loaded.ok) return errorValue(loaded.error)
+    const { board, bytes } = loaded
+    if (!Number.isSafeInteger(board.rev) || board.rev < 0) return fail('board', '源板版本号无效。')
+    const validated = normalize(board, { allowEmpty: true })
+    if (!validated.ok) return errorValue(validated.error)
+    const ids = new Set(board.parts.map(part => part.id))
+    const hasPart = endpoint => ids.has(String(endpoint ?? '').split('/')[0])
+    if (board.links.some(link => !hasPart(link?.a) || !hasPart(link?.b))) {
+      return fail('board', '源板连接引用了不存在的零件。')
+    }
+
+    const conflict = () => fail('name', '目标文件已存在，拒绝覆盖 ' + file)
+    if (existsSync(file)) return conflict()
+    try {
+      // previous=null 用独占硬链接发布临时文件，即使并发创建也不会替换已有目标。
+      commitFile(file, null, bytes)
+    } catch (err) {
+      if (err.code === 'EEXIST' || existsSync(file)) return conflict()
+      throw err
+    }
+    return {
+      ok: true, format: 'draftboard', file, rev: board.rev, parts: board.parts.length, bytes: bytes.length,
+      text: '已分支 rev ' + board.rev + '（' + board.parts.length + ' 件）。后续请指定 board=' + JSON.stringify(file),
+    }
+  }
 
   /**
    * 导出：草稿 → 能给 CAD 用的文件。
@@ -3319,15 +3550,16 @@ export function apply(ctx, rawConfig) {
       type: 'object',
       additionalProperties: false,
       properties: {
+        board: BOARD_PARAM_SCHEMA,
         format: {
           type: 'string',
-          enum: EXPORT_KEYS,
+          enum: [...EXPORT_KEYS, 'draftboard'],
           description:
             'step（默认，装配+颜色，SolidWorks/NX/Creo 读）、obj（按件分段+材质色，附 .mtl）、'
-            + '3mf（打印用，一件一个 object，无颜色）、ply（带顶点色）、stl（三角汤，只有形状）。',
+            + '3mf（打印用，一件一个 object，无颜色）、ply（带顶点色）、stl（三角汤，只有形状）、draftboard（完整分支，需源文件和新 name，拒绝覆盖）。',
         },
-        dir: { type: 'string', description: '导出到哪个目录；不给就落在工作区 drafts/exports/。' },
-        name: { type: 'string', description: '文件名（不含扩展名）；不给按板标题起。' },
+        dir: { type: 'string', description: '导出目录，draftboard 相对会话工作目录解析。默认工作区 drafts/exports/。' },
+        name: { type: 'string', description: '文件名。分支必填，省略 format 时用 .draftboard 后缀指定分支。几何格式不带扩展名，默认按板标题起。' },
         colors: { type: 'boolean', description: 'step 是否带零件颜色，默认 true。' },
         solidworks: {
           type: 'boolean',
@@ -3346,6 +3578,7 @@ export function apply(ctx, rawConfig) {
           file: { type: 'string' },
           bytes: { type: 'number' },
           parts: { type: 'number' },
+          rev: { type: 'number' },
           skipped: { type: 'number' },
           triangles: { type: 'number' },
           volume: { type: 'number' },
@@ -3355,20 +3588,27 @@ export function apply(ctx, rawConfig) {
         },
       },
       render(args, value) {
+        if (value?.ok === false) return textValue(value)
         return [{ type: 'text', text: String((value && value.text) || '') }]
       },
     },
     isConcurrencySafe: () => false,
     // 导进 SolidWorks 要看它吃多大文件（164 件约 60 MB），给足时间；纯导出用不了这么多。
     timeoutMs: 300000,
-    async execute(args, exec) {
+    execute: withJsonOutput(async (args, exec) => {
       try {
-        const target = await boardOf(exec)
-        const board = await readBoard(target.dir)
+        // 冷恢复的旧线程可能保留原 format 枚举。仅在调用者省略格式且明确给出快照后缀时推断。
+        const requested = typeof args?.format === 'string' ? args.format.trim().toLowerCase() : ''
+        const byExtension = args?.format === undefined
+          && typeof args?.board === 'string' && /\.draftboard$/i.test(args.board.trim())
+          && typeof args?.name === 'string' && /\.draftboard$/i.test(args.name.trim())
+        if (requested === 'draftboard' || byExtension) return await branchSnapshot(args, exec)
+        const format = requested || 'step'
+        const target = await boardOf(exec, args && args.board)
+        const loaded = await loadTargetBoard(target)
+        if (!loaded.ok) return errorValue(loaded.error)
+        const board = loaded.board
         if (!board) return errorValue({ code: 'DRAFT_EMPTY', message: '这块板还是空的，没东西可导出。' })
-        // 格式原样传下去：exportBoard 会自己校验，写错名字就在那儿报错。
-        // 这里**不要**再兜一个默认值——两处各写一份默认，迟早会不一致。
-        const format = args && typeof args.format === 'string' && args.format.trim() ? args.format.trim().toLowerCase() : 'step'
         const spec = EXPORT_FORMATS.find((entry) => entry.key === format)
         if (!spec) {
           return errorValue({
@@ -3411,13 +3651,13 @@ export function apply(ctx, rawConfig) {
           ok: true,
           format,
           file,
-          extra: extraFile || undefined,
+          ...(extraFile ? { extra: extraFile } : {}),
           bytes,
           parts: report.parts,
           skipped: report.skipped,
           triangles: report.triangles,
           volume: report.volume,
-          solidworks: sw || undefined,
+          ...(sw ? { solidworks: sw } : {}),
           text: [
             `导出 rev ${board.rev} → ${spec.label}（.${spec.ext}）`,
             ` 文件：${file}（${(bytes / 1024).toFixed(0)} KB）`,
@@ -3448,7 +3688,7 @@ export function apply(ctx, rawConfig) {
       } catch (error) {
         return errorValue({ code: 'DRAFT_EXPORT', message: error instanceof Error ? error.message : String(error) })
       }
-    },
+    }),
   })
 
   /**
@@ -3497,6 +3737,7 @@ export function apply(ctx, rawConfig) {
         },
       },
       render(args, value) {
+        if (value?.ok === false) return textValue(value)
         return [{ type: 'text', text: String((value && value.text) || '') }]
       },
     },
@@ -3506,6 +3747,9 @@ export function apply(ctx, rawConfig) {
       try {
         const file = typeof args.file === 'string' ? args.file.trim() : ''
         if (!file) return errorValue({ code: 'DRAFT_IMPORT', message: '要给一个 file 路径。' })
+        if (/\.draftboard$/i.test(file)) {
+          return errorValue({ code: 'DRAFT_IMPORT', field: 'file', message: `草稿快照请用 draft_peek(${JSON.stringify({ board: file, show_image: false })}) 只读打开。draft_import 仅解码网格。` })
+        }
         const resolved = path.resolve(file)
         let bytes
         try {

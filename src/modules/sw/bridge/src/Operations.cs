@@ -576,6 +576,7 @@ namespace SwMcp
             using (SwHost h = SwHost.Attach())
             {
                 IModelDoc2 doc = RequireDesignDocument(h, designId, "capture");
+                OutputFiles.EnsureParent(path);
                 bool namedApplied = false, zoomApplied = false, blankApplied = false;
                 if (mutateView)
                 {
@@ -605,22 +606,29 @@ namespace SwMcp
                 Dictionary<string, object> highlighted = Observe.Highlight(doc, highlightIds);
 
                 DateTime started = DateTime.UtcNow;
-                // SaveBMP lives on IModelDoc2 in this interop version, not on the
-                // extension object where the 2024 help pages put it.
-                string written = Observe.RenderTo(doc, path, width, height);
-                bool ok = written != null;
-
-                string caption = Json.Str(req, "caption", null);
-                if (ok && !string.IsNullOrEmpty(caption))
-                    Observe.DrawCaption(path, caption);
-                if (highlightIds.Count > 0)
-                    SafeVoid(delegate { doc.ClearSelection2(true); });
+                try
+                {
+                    Observe.RenderTo(doc, path, width, height);
+                    string caption = Json.Str(req, "caption", null);
+                    if (!string.IsNullOrEmpty(caption)) Observe.DrawCaption(path, caption);
+                }
+                catch (BridgeError ex)
+                {
+                    ex.Detail["viewMutated"] = Json.Dict("namedView", namedApplied ? named : null,
+                        "zoomToFit", zoomApplied, "blankRefGeom", blankApplied);
+                    throw;
+                }
+                finally
+                {
+                    if (highlightIds.Count > 0)
+                        SafeVoid(delegate { doc.ClearSelection2(true); });
+                }
                 double ms = (DateTime.UtcNow - started).TotalMilliseconds;
                 long size = 0;
                 try { if (File.Exists(path)) size = new FileInfo(path).Length; } catch { }
 
                 Dictionary<string, object> result = Json.Dict(
-                    "saved", ok,
+                    "saved", true,
                     "path", path,
                     "bytes", size,
                     "width", width,
@@ -1099,15 +1107,17 @@ namespace SwMcp
                     if (string.IsNullOrEmpty(doc.GetPathName()))
                         throw new BridgeError("BAD_ARGUMENT",
                             "the document has never been saved; pass an explicit \"path\"");
-                    bool okSave = doc.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, 0, 0);
+                    OutputFiles.EnsureParent(doc.GetPathName());
+                    int saveErrors = 0, saveWarnings = 0;
+                    bool okSave = doc.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref saveErrors, ref saveWarnings);
                     if (okSave)
                         WorkRegistry.Record(designId, doc.GetTitle(), doc.GetPathName(),
                             WorkRegistry.OriginBuild, Json.Str(req, "sessionId", null));
-                    return Json.Dict("saved", okSave, "path", doc.GetPathName());
+                    return Json.Dict("saved", okSave, "path", doc.GetPathName(),
+                        "errors", saveErrors, "warnings", saveWarnings);
                 }
 
-                string dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                OutputFiles.EnsureParent(path);
 
                 // A previous run can leave a document open on the same path. Saving
                 // over it returns swGenericSaveError (1) even though the model is
@@ -1240,8 +1250,7 @@ namespace SwMcp
                 // A2：导出会在文档上清选择、再 SaveAs；落在用户那份上等于替他改了
                 // 选择状态还写了一个文件出去。
                 IModelDoc2 doc = RequireDesignDocument(h, designId, "export");
-                string dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                OutputFiles.EnsureParent(path);
 
                 // Selection first: a selected face is what turns this export into a
                 // 10 kB file that still reports success.
@@ -1552,21 +1561,15 @@ namespace SwMcp
                     c.DeclareParameters(definition.ContainsKey("params") ? Json.Obj(definition["params"]) : null);
                     steps.Add("parameters " + c.Params.Count);
 
-                    // 全局变量不在建特征之前写：实测「先写全局变量、再绑尺寸」时方程式管理器
-                    // 一律返回 rc=-1（四种写法都试过），而「先绑尺寸」时 SW 会隐式把变量建出来。
-                    // 顺序改成：建特征（绑定在这里发生）→ 补齐没被绑定带出来的参数。
-                    // variables 只有 PushGlobalVariables() 才会填上，所以「方程式被拒」的
-                    // 判定必须放在它之后 —— 见下面那段。
-                    List<object> variables = new List<object>();
+                    // Add2 requires a declared RHS. Even quoted names are not created implicitly.
+                    List<object> variables = c.PushGlobalVariables();
+                    steps.Add("globalVariables " + variables.Count
+                        + " (added " + c.VariablesAdded + ", existed " + c.VariablesExisted + ")");
 
                     Builder b = new Builder(h, doc);
                     List<object> features = c.BuildFeatures(
                         Json.Items(definition["features"]), b);
                     steps.Add("features " + features.Count);
-
-                    variables = c.PushGlobalVariables();
-                    steps.Add("globalVariables " + variables.Count
-                        + " (added " + c.VariablesAdded + ", existed " + c.VariablesExisted + ")");
 
                     // 往方程式管理器写全局变量失败，是环境问题，不是设计问题 ——
                     // 而且它不会以异常形式出现：Add2 只是返回 -1，几何照样建对，
@@ -1599,7 +1602,9 @@ namespace SwMcp
                         rejectionTexts.Add(line);
                         if (firstRejection == null) firstRejection = line;
                     }
-                    bool equationDriven = c.Bindings.Count > 0;
+                    bool equationDriven = c.AcceptedBinds > 0;
+                    bool allDriven = equationDriven && c.AcceptedBinds == c.RequestedBinds
+                        && rejectedParams.Count == 0;
                     // 字面值兜底：绑定没写成时 BindDimension 直接把参数值写进尺寸，
                     // 改参数靠重建。只有「请求过绑定、且每一条都落成了字面值」才算兜住。
                     bool literalCovered = c.RequestedBinds > 0
@@ -1673,11 +1678,11 @@ namespace SwMcp
                             // 否则就是字面值驱动、改参数靠重建（literal）。部分参数被拒时
                             // 不能报 equation —— 那些参数改不动，报 equation 就把「改参数没反应」
                             // 重新藏了起来。字段名不变，只按事实选值。
-                            "mode", equationDriven && rejectedParams.Count == 0 ? "equation" : "literal",
-                            "accepted", c.Bindings.Count,
+                            "mode", allDriven ? "equation" : "literal",
+                            "accepted", c.AcceptedBinds,
                             "appliedLiteral", c.LiteralApplied,
                             "requested", c.RequestedBinds,
-                            "note", equationDriven && rejectedParams.Count == 0
+                            "note", allDriven
                                 ? "dimensions follow global variables; edit parameters rewrites the variables"
                                 : rejectedParams.Count > 0
                                     ? "the equation manager refused " + rejectedParams.Count + "/"
@@ -1685,7 +1690,8 @@ namespace SwMcp
                                         + string.Join(", ", rejectedParams.ToArray())
                                         + "); those parameters are baked into the geometry as literal values, "
                                         + "so edits to them rebuild the part from the definition"
-                                    : "this instance refused every equation binding, so parameter values are baked into the geometry at build; edit parameters rebuilds the part from the definition"),
+                                    : c.RequestedBinds == 0 ? "no equation bindings requested"
+                                    : "some or all dimensions are literal; see notes for rejected bindings"),
                         "parameters", Json.Dict(
                             "resolved", ToPlain(c.Params)),
                         "geometry", geometry,
@@ -1897,34 +1903,26 @@ namespace SwMcp
             }
         }
 
-        /// <summary>Writes a viewport snapshot as indexed BMP. Kept as BMP on
-        /// purpose: the conversion to PNG happens in Node so a failure there can
-        /// never lose a model that already exists.</summary>
+        // Keep the model readout even when its optional preview fails.
         static Dictionary<string, object> CaptureView(IModelDoc2 doc, string path, int width, int height, out string error)
         {
             error = null;
             try
             {
-                string dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                bool ok = doc.SaveBMP(path, width, height);
-                if (!ok)
-                {
-                    error = "SaveBMP returned false";
-                    return Json.Dict("path", path, "captured", false);
-                }
-                FileInfo fi = new FileInfo(path);
-                if (!fi.Exists || fi.Length == 0)
-                {
-                    error = "SaveBMP reported success but wrote no bytes";
-                    return Json.Dict("path", path, "captured", false);
-                }
-                return Json.Dict("path", path, "captured", true, "bytes", fi.Length, "format", "bmp");
+                Observe.RenderTo(doc, path, width, height);
+                return Json.Dict("path", path, "captured", true, "bytes", new FileInfo(path).Length,
+                    "format", path.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ? "png" : "bmp");
+            }
+            catch (BridgeError ex)
+            {
+                error = ex.Message;
+                return Json.Dict("path", path, "captured", false, "code", ex.Code, "detail", ex.Detail);
             }
             catch (COMException ex)
             {
                 error = "SaveBMP failed: " + ex.Message;
-                return Json.Dict("path", path, "captured", false);
+                return Json.Dict("path", path, "captured", false, "code", "SW_COM_ERROR",
+                    "detail", Json.Dict("stage", "SaveBMP", "hresult", "0x" + ex.HResult.ToString("X8")));
             }
         }
 

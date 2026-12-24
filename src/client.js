@@ -1,6 +1,6 @@
 /*!
  * dsh-engineering-suite —— 统一浏览器客户端包（由 scripts/build-client.mjs 自动生成，勿手改）。
- * 合并：FreeCAD 实时草稿板（按需启用） + SOLIDWORKS 3D 成果预览。
+ * FreeCAD 实时草稿板、SOLIDWORKS 3D 预览和工程子代理能力标签。
  */
 window.__ModuleLoader__.load({
   id: 'dsh-engineering-suite',
@@ -4654,6 +4654,17 @@ window.__ModuleLoader__.load({
     const EDGE_WIDTH = 1.15
     const ALIGN_DOT = 0.9
     const FEATURE_KINDS = ['bore', 'boss', 'slot', 'tap']
+    const EXTENDED_FEATURE_KINDS = [
+      'pocket',
+      'flange_pocket',
+      'counterbore',
+      'dowel',
+      'retaining_arc',
+      'chamfer',
+      'fillet',
+      'keyway',
+      'groove',
+    ]
     // `links[].kind` 的装配接头（非传动副）。weld = 焊在一起 / 铸造一体 / 不可拆的固定连接：
     // 它和 bolt/press/slide/pin 的区别只是「可不可拆」，对检查器的作用相同——
     // 告诉 inspectBoard「这一对不是撞上了」。专门给它一个词，是因为真板子上最大的
@@ -4815,11 +4826,11 @@ window.__ModuleLoader__.load({
       return undefined
     }
 
-    /** 零件 / 特征的稳定标识：字母数字和 - _，最多 16 字；大小写照原样保留，引用时按原样匹配。 */
+    /** 零件 / 特征的稳定标识：字母数字和 - _，最多 64 字；大小写照原样保留，引用时按原样匹配。 */
     function sanitizeId(value) {
       if (typeof value !== 'string') return ''
       const text = value.trim()
-      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$/.test(text)) return ''
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(text)) return ''
       return text
     }
 
@@ -5228,8 +5239,13 @@ window.__ModuleLoader__.load({
         return invalid(field, '特征必须是对象，如 { kind:"bore", dia:8 }')
       }
       const kind = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : ''
+      if (EXTENDED_FEATURE_KINDS.includes(kind)) {
+        // 扩展加工特征元数据（如 pocket / flange_pocket / counterbore / dowel / retaining_arc）：
+        // 原样保留字段，确保 .draftboard 往返读写不丢工程语义。
+        return { ...raw, kind }
+      }
       if (!FEATURE_KINDS.includes(kind)) {
-        return invalid(`${field}.kind`, `特征 kind 只能是 ${FEATURE_KINDS.join(' / ')}，收到 ${JSON.stringify(raw.kind)}`)
+        return invalid(`${field}.kind`, `特征 kind 只能是 ${FEATURE_KINDS.join(' / ')}（或扩展 ${EXTENDED_FEATURE_KINDS.join(' / ')}），收到 ${JSON.stringify(raw.kind)}`)
       }
       const halfW = extent[0] / 2
       const halfD = extent[1] / 2
@@ -5662,8 +5678,9 @@ window.__ModuleLoader__.load({
               const parsed = readFeature(raw.features[fi], `${field}.features[${fi}]`, shape, extent, warnings)
               if (parsed && parsed.ok === false) return parsed
               if (!parsed) continue
-              // 螺孔在盒体/板上和普通孔一样挖穿，只是多画一圈螺纹。
-              if (spec.axial) {
+              const isExtended = EXTENDED_FEATURE_KINDS.includes(parsed.kind)
+              // 螺孔在盒体/板上和普通孔一样挖穿，只是多画一圈螺纹；扩展加工元数据原样保留。
+              if (!isExtended && spec.axial) {
                 if (parsed.kind !== 'bore') {
                   warnings.push(`${field}.features[${fi}]：${shape} 只支持过轴线的孔，其它特征已忽略`)
                   continue
@@ -5674,10 +5691,10 @@ window.__ModuleLoader__.load({
                 parsed.at = [0, 0]
                 parsed.through = true
                 parsed.depth = dims[1]
-              } else if (!spec.flat) {
+              } else if (!isExtended && !spec.flat) {
                 warnings.push(`${field}.features[${fi}]：${shape} 不支持特征，已忽略（换 box/plate/cylinder 才画得出细节）`)
                 continue
-              } else if ((shape === 'rack' || shape === 'link') && parsed.kind !== 'bore' && parsed.kind !== 'tap') {
+              } else if (!isExtended && (shape === 'rack' || shape === 'link') && parsed.kind !== 'bore' && parsed.kind !== 'tap') {
                 warnings.push(`${field}.features[${fi}]：${shape} 只画得出通孔，${parsed.kind} 已忽略`)
                 continue
               }
@@ -5741,7 +5758,16 @@ window.__ModuleLoader__.load({
         //
         // 通用化之后统一补一条 derived 的 bore 特征：localMesh 和 holesOf 都靠 features
         // 认孔，只挂一个 hole 字段而不落成特征，下游会一半看得见一半看不见。
-        if (hole === undefined && finiteNumber(raw.hole) && raw.hole > 0 && spec.axial) {
+        if (
+          hole === undefined
+          && finiteNumber(raw.hole)
+          && raw.hole > 0
+          && spec.axial
+          && shape !== 'bearing'
+          && shape !== 'washer'
+          && shape !== 'nut'
+          && shape !== 'torus'
+        ) {
           const asked = round2(raw.hole)
           if (asked < dims[0]) {
             hole = asked
@@ -5803,7 +5829,9 @@ window.__ModuleLoader__.load({
         // 轴承的内孔是它**尺寸的一部分**（dims: [外径, 内径, 宽]），不是可选的 features。
         // 不把 dims[1] 记进 hole，下游所有「能不能穿过去」的判断都看不见这圈孔：
         // 轴穿轴承会被判成穿实体、衬套装进轴承会被判成装不进——可轴承天生就该有内孔。
-        if (shape === 'bearing' && hole === undefined && finiteNumber(dims[1]) && dims[1] > 0) {
+        // 无论通过 patch 改 dims 还是改 params 驱动 dims[1]，hole 都必须随 dims[1] 同步重算，
+        // 不能沿用上一版残留的旧 hole 值。
+        if (shape === 'bearing' && finiteNumber(dims[1]) && dims[1] > 0) {
           hole = round2(Math.min(dims[1], dims[0] * 0.85))
         }
         // 螺母和垫圈的天生内孔同理，只是它们一直没被记进 hole。
@@ -7213,6 +7241,17 @@ window.__ModuleLoader__.load({
           // 手写了 at 就不再是「自动排布」的件了：不清这个标记，下一版会把它算回原位。
           if (key === 'at') delete target.auto
           target[key] = value
+        }
+        // 轴承 / 垫圈 / 螺母 / 圆环的内孔由 dims（或 nut 的 spec/metric）派生；
+        // 局部 patch 改了尺寸但没显式传 hole 时清掉旧派生 hole，让 normalize 按新尺寸重算。
+        const effectiveShape = typeof body.shape === 'string' ? body.shape : target.shape
+        if (!('hole' in body)) {
+          if (
+            ('dims' in body && (effectiveShape === 'bearing' || effectiveShape === 'washer' || effectiveShape === 'nut' || effectiveShape === 'torus'))
+            || (('spec' in body || 'metric' in body) && effectiveShape === 'nut')
+          ) {
+            delete target.hole
+          }
         }
         // 整件替换：新写的 expr 由 normalize 那边补，旧的不要留。
         target.id = id
@@ -12738,7 +12777,10 @@ window.__ModuleLoader__.load({
         return `啮合 ${name(a)}×${name(b)}${value ? ` i ${value}` : ''}${mech.auto ? '（自动）' : ''}`
       }
       if (mech.kind === 'rack') return `齿条 ${name(a)}×${name(b)}`
-      return `蜗杆 ${name(a)}×${name(b)}`
+      if (mech.kind === 'worm') return `蜗杆 ${name(a)}×${name(b)}`
+      if (mech.kind === 'coaxial') return `同轴 ${name(a)}×${name(b)}`
+      if (mech.kind === 'bevel') return `锥齿轮 ${name(a)}×${name(b)}`
+      return `${mech.kind || '未知传动'} ${name(a)}×${name(b)}`
     }
 
     // ---------------------------------------------------------------------------
@@ -19539,11 +19581,13 @@ window.__ModuleLoader__.load({
       }
       // 右上角那个「跳到对话」要是可用的：这一版靠 uiWorkspace（openSessionById），
       // 走不到就把按钮置灰并说明，别让人点了没反应。
-      return h(BoardPanel, {
+      const board = h(BoardPanel, {
         onClose: close,
         inTab: true,
         onOpenSession: (props && props.onOpenSession) || openSessionById,
       })
+      const SwDraftView = window[Symbol.for('dsh.engineering.sw-draft-view')]
+      return SwDraftView ? h(SwDraftView, null, board) : board
     }
 
     // 打开画板的唯一入口：右栏服务在就用右栏，不在才退回浮窗。
@@ -19855,7 +19899,7 @@ function hoverThrottleNeeded(modelStats, sketchStats) {
  *  stat 只是「加速通道」，绝不是必经关卡：>1200ms 还没拿到绝对路径就带着原始地址发请求。 */
 var PATH_RESOLVE_GRACE_MS = 1200;
 /** 硬性超时：到点还没出图就显示失败卡片，禁止任何无限 loading。 */
-var PATH_HARD_TIMEOUT_MS = 20000;
+var PATH_HARD_TIMEOUT_MS = 150000;
 /** 三点法取样上限。 */
 var MAX_SAMPLE_POINTS = 3;
 
@@ -23087,6 +23131,7 @@ var CAP_WELD_EPS = 1e-5;       // × 对角线：端点量化焊接容差
 var CAP_CACHE_MAX = 8;         // 最近 8 个 (axis, round(offset,3), flip)
 var CAP_REBUILD_DEBOUNCE_MS = 60;
 var CAP_GEOMETRY_CACHE = [];   // [{ key, result }]，LRU（最近使用在尾部）
+var CAP_VIEWER_SEQUENCE = 0;
 var CAP_CACHE_STATS = { hits: 0, misses: 0, builds: 0 };
 
 function capNowMs() {
@@ -23838,7 +23883,10 @@ function resolveModel(path, refresh, base) {
   });
   if (!refresh) {
     RESOLVE_CACHE.set(key, promise);
-    promise.catch(function () { if (RESOLVE_CACHE.get(key) === promise) RESOLVE_CACHE.delete(key); });
+    // Coalesce simultaneous requests only. "No preview" is a successful HTTP
+    // response too, and may stop being true on the very next save.
+    var release = function () { if (RESOLVE_CACHE.get(key) === promise) RESOLVE_CACHE.delete(key); };
+    promise.then(release,release);
   }
   return promise;
 }
@@ -23919,7 +23967,7 @@ function fetchMeshBuffer(path, deflectionOrPrecision, refresh, extra) {
     maxTriangles = PRECISION_TIERS[precision].maxTriangles;
   }
   var base = opts.base || '';
-  var key = path + '#' + (precision || String(deflection)) + (base ? '|' + base : '');
+  var key = path + '#' + (precision || String(deflection)) + (base ? '|' + base : '') + (opts.revision ? '|' + opts.revision : '');
   if (!refresh && MESH_CACHE.has(key)) {
     // LRU touch: move to the end so frequently used files survive trimming
     var cached = MESH_CACHE.get(key);
@@ -23948,6 +23996,7 @@ function fetchMeshBuffer(path, deflectionOrPrecision, refresh, extra) {
   });
   MESH_CACHE.set(key, promise);
   promise.then(function (buffer) {
+    if (MESH_CACHE.get(key)!==promise) return;
     MESH_CACHE_BYTES.set(key, buffer && buffer.byteLength ? buffer.byteLength : 0);
     trimMeshCache(MESH_CACHE, MESH_CACHE_BYTES, {});
   }, function () {
@@ -24108,13 +24157,10 @@ function buildSketchOnlyNotice(model) {
   var designId = sketch.designId || (model && model.resolve && model.resolve.designId) || '';
   if (designId) parts.push('设计 ' + designId);
   parts.push(sketchOnlyDisabledText());
-  var deliver = (model && model.resolve && model.resolve.deliver) || '';
   var solidFeatures = (model && model.resolve && model.resolve.sketch &&
     typeof model.resolve.sketch.solidFeatureCount === 'number') ? model.resolve.sketch.solidFeatureCount : -1;
   if (solidFeatures === 0) {
     parts.push('这个设计只有草图（零实体），导不出 STEP：想看到实体请先在 SOLIDWORKS 里把它拉伸成实体');
-  } else if (deliver) {
-    parts.push('想看到实体请让 agent 执行 ' + deliver);
   }
   return parts.join(' · ');
 }
@@ -24145,7 +24191,7 @@ function loadModelData(absPath, options) {
     if (!resolved || resolved.ok !== true) {
       throw httpError((resolved && resolved.message) || '该文件没有可用的 3D 数据', {
         hint: (resolved && resolved.hint) || '',
-        code: (resolved && resolved.code) || 'NO_MESH_SOURCE',
+        code: (resolved && resolved.code) || 'PREVIEW_UNAVAILABLE',
       });
     }
     // 草图视图：宿主明确说「只有草图、没有 STEP 网格」。不请求 /sw3d/mesh（那边会回 JSON
@@ -24167,7 +24213,9 @@ function loadModelData(absPath, options) {
       });
     }
     var sourceLabel;
-    if (resolved.meshSource === 'sibling-step') {
+    if (resolved.meshSource === 'sidecar-step') {
+      sourceLabel = resolved.stale ? '读取上次预览' : '读取 SW 快照';
+    } else if (resolved.meshSource === 'sibling-step') {
       sourceLabel = '使用同名 STEP 预览 ' + (fileExt || 'SLDPRT');
     } else if (resolved.meshSource === 'fallback-step') {
       sourceLabel = '使用最接近的 STEP 预览 ' + (resolved.sibling ? baseNameOf(resolved.sibling) : '');
@@ -24175,7 +24223,7 @@ function loadModelData(absPath, options) {
       sourceLabel = '解析 ' + ((resolved.format || fileExt || '模型').toUpperCase());
     }
     report(sourceLabel, '文件 ' + fileName + ' · ' + formatBytes(resolved.bytes));
-    return fetchMeshBuffer(absPath, precision, false, { base: base }).then(function (buffer) {
+    return fetchMeshBuffer(absPath, precision, false, { base: base, revision:resolved.cached?.key }).then(function (buffer) {
       report('解析网格数据…', '');
       return parseS3DM(buffer);
     });
@@ -24233,7 +24281,33 @@ function hexFromCssColor(css) {
   return { dark: lum < 0.5 };
 }
 
+// Keep the original face/edge IDs for annotations and picking. Only visible
+// triangles and polylines feed the renderer, CPU ray grid and section cap.
+function visibleGeometry(source, hidden) {
+  if (!hidden.size) return source;
+  var index = new Uint32Array(source.index.length);
+  var map = new Uint32Array(source.faceOfTriangle.length);
+  var visible = source.faces.map(function (face) { return !hidden.has(face.partId); });
+  var n = 0;
+  for (var i=0;i<map.length;i++) {
+    var f = source.faceOfTriangle[i];
+    if (!visible[f]) continue;
+    map[n] = f;
+    index[3*n] = source.index[3*i];
+    index[3*n+1] = source.index[3*i+1];
+    index[3*n+2] = source.index[3*i+2];
+    n++;
+  }
+  var edges = source.edges.map(function (edge) {
+    return (edge.faces || []).some(function (face) { return visible[face]; }) ? edge : null;
+  });
+  return { index:index.subarray(0,n*3), faceOfTriangle:map.subarray(0,n), edges:edges,
+    edgeGeometry:buildEdgeGeometry({edges:edges},source.edgePosition,null) };
+}
+
 function createViewer(container, model, callbacks) {
+  var fullModel = Object.assign({}, model);
+  var measuring = false;
   var THREE = loadTHREE();
   var cb = callbacks || {};
   var doc = container.ownerDocument || document;
@@ -24246,9 +24320,9 @@ function createViewer(container, model, callbacks) {
   var center = min.clone().add(max).multiplyScalar(0.5);
   var size = max.clone().sub(min);
   var diagonal = Math.max(size.length(), 1e-4);
-  // 封盖几何缓存键的一部分：同一个 viewer 的网格不变，缓存在模块级（最近 8 个 offset）。
-  var meshCapCacheId = 'v' + (model.position ? model.position.length : 0) + 'x' + (model.index ? model.index.length : 0) +
-    '@' + (Number(bbox[0]) + ':' + Number(bbox[1]) + ':' + Number(bbox[2]) + ':' + Number(bbox[3]) + ':' + Number(bbox[4]) + ':' + Number(bbox[5]));
+  // A new pose can have exactly the old triangle count and bounding box.
+  // Share caps across section changes only within this viewer revision.
+  var meshCapCacheId = 'v' + (++CAP_VIEWER_SEQUENCE);
 
   var width = Math.max(container.clientWidth || 0, 1);
   var height = Math.max(container.clientHeight || 0, 1);
@@ -24460,8 +24534,25 @@ function createViewer(container, model, callbacks) {
     phi: VIEW_PRESETS.iso.phi,
   };
 
+  // Fit the actual projected vertices. A bounding sphere leaves most of a
+  // narrow sidebar empty for vertical shafts and elongated assemblies.
+  var fitted = true;
   function fitRadius() {
     var vFov = camera.fov * Math.PI / 180;
+    var pos = model.position;
+    if (pos && pos.length) {
+      var theta = orbit.theta, phi = clamp(orbit.phi, 0.002, Math.PI - 0.002);
+      var st = Math.sin(theta), ct = Math.cos(theta), sp = Math.sin(phi), cp = Math.cos(phi);
+      var sy = 1.16 / Math.tan(vFov / 2), sx = sy / Math.max(camera.aspect, 1e-3);
+      var distance = diagonal * 0.55;
+      for (var i=0; i<pos.length; i+=3) {
+        var x=pos[i]-center.x, y=pos[i+1]-center.y, z=pos[i+2]-center.z;
+        var depth = st*x + ct*z;
+        var margin = Math.max(sx*Math.abs(ct*x-st*z), sy*Math.abs(sp*y-cp*depth));
+        distance = Math.max(distance, sp*depth + cp*y + margin);
+      }
+      if (Number.isFinite(distance)) return distance;
+    }
     var hFov = 2 * Math.atan(Math.tan(vFov / 2) * Math.max(camera.aspect, 1e-3));
     var sphereR = diagonal * 0.5;
     var d = Math.max(sphereR / Math.sin(vFov / 2), sphereR / Math.sin(hFov / 2));
@@ -24492,10 +24583,11 @@ function createViewer(container, model, callbacks) {
     if (!preset) return;
     orbit.theta = preset.theta;
     orbit.phi = preset.phi;
-    applyCamera();
+    fitView();
   }
 
   function fitView() {
+    fitted = true;
     orbit.target.copy(center);
     orbit.radius = fitRadius();
     applyCamera();
@@ -24505,7 +24597,7 @@ function createViewer(container, model, callbacks) {
   /** 几何法封盖：重算断面并挂到 capMesh。三角形数 < 5000 不做任何降级。 */
   function rebuildCapGeometry() {
     capLastBuildAt = capNowMs();
-    if (!sectionState.enabled) {
+    if (!sectionState.enabled || (model.index && !model.index.length)) {
       capMesh.visible = false;
       return;
     }
@@ -24742,6 +24834,32 @@ function createViewer(container, model, callbacks) {
   /* ---------------- 角点（点）拾取 ---------------- */
   // 角点集来自 B-rep 边端点焊接（三角化节点太密，不能直接当点用）。
   var cornerSet = buildCornerSet(model.edges, model.edgePosition, bbox);
+  var fullCacheId = meshCapCacheId;
+  function hideParts(ids, annotations) {
+    var subset = visibleGeometry(fullModel, new Set(ids));
+    model.index = subset.index;
+    model.faceOfTriangle = subset.faceOfTriangle;
+    model.edges = subset.edges;
+    model.edgeGeometry = edgeGeometryData = subset.edgeGeometry;
+    meshGeometry.dispose();
+    meshGeometry.setIndex(new THREE.BufferAttribute(model.index,1));
+    edgeGeometry.dispose();
+    edgeGeometry.setAttribute('position',new THREE.BufferAttribute(edgeGeometryData.positions,3));
+    edgeGeometry.boundingSphere = null;
+    edgeGrid = buildEdgeSpatialGrid(edgeGeometryData,bbox,{cellSize:Math.max(diagonal/128,pickThreshold*2)});
+    model.cornerSet = cornerSet = buildCornerSet(model.edges,model.edgePosition,bbox);
+    meshCapCacheId = fullCacheId + ':' + ids.join(',');
+    hoverEdgeIndex = -1;
+    hoverLines.visible = false;
+    select(null);
+    setSamplePoints([]);
+    clearMarkers();
+    refreshAnnotated(annotations || []);
+    applySection(sectionState);
+    var hidden = new Set(ids);
+    return { triangleCount:model.index.length/3, edgeCount:model.edges.filter(Boolean).length,
+      faceCount:model.faces.filter(function(face){return !hidden.has(face.partId);}).length };
+  }
   var vertexThreshold = vertexPickThreshold(bbox);
 
   function pickVertexFromRay() {
@@ -26388,6 +26506,7 @@ function createViewer(container, model, callbacks) {
     if (!drag.moved && Math.abs(event.clientX - drag.startX) + Math.abs(event.clientY - drag.startY) > 3) {
       drag.moved = true;
     }
+    if (dx || dy) fitted = false;
     if (drag.mode === 'rotate') {
       orbit.theta -= dx * 0.0075;
       orbit.phi -= dy * 0.0075;
@@ -26407,6 +26526,19 @@ function createViewer(container, model, callbacks) {
     drag = null;
     try { dom.releasePointerCapture(event.pointerId); } catch (e) { /* ignore */ }
     if (current.mode === 'rotate' && !current.moved) {
+      if (measuring) {
+        var hit = pickAt(event.clientX,event.clientY);
+        var surface = pickFaceFromRay();
+        if (surface && (!hit || hit.distance > surface.distance + pickThreshold)) hit = surface;
+        if (hit && hit.point && isFn(hit.point.toArray)) {
+          var points = samplePoints.length === 1 ? samplePoints.slice() : [];
+          points.push(hit.point.toArray());
+          setSamplePoints(points);
+          if (isFn(cb.onMeasure)) cb.onMeasure(points);
+        }
+        lastClick = null;
+        return;
+      }
       if (current.alt || (event && event.altKey)) {
         // Alt+点击 = 三点法取样（不改选中，正常点选还是左键单击）
         sampleAt(event.clientX, event.clientY);
@@ -26476,6 +26608,7 @@ function createViewer(container, model, callbacks) {
     if (event.deltaMode === 1) delta *= 16;
     else if (event.deltaMode === 2) delta *= 100;
     var factor = Math.exp(delta * 0.0012);
+    fitted = false;
     orbit.radius = clamp(orbit.radius * factor, diagonal * 0.02, diagonal * 30);
     applyCamera();
   }
@@ -26529,7 +26662,7 @@ function createViewer(container, model, callbacks) {
       if (!w || !h) return;
       renderer.setSize(w, h, false);
       camera.aspect = w / h;
-      applyCamera();
+      if (fitted) fitView(); else applyCamera();
     });
     resizeObserver.observe(container);
   }
@@ -26638,6 +26771,17 @@ function createViewer(container, model, callbacks) {
       anchorElement = null;
     },
     setView: setView,
+    cameraState: function () {
+      return {theta:orbit.theta,phi:orbit.phi,scale:orbit.radius/diagonal,fitted:fitted,
+        shift:orbit.target.clone().sub(center).multiplyScalar(1/diagonal).toArray()};
+    },
+    restoreCamera: function (pose) {
+      orbit.theta=pose.theta;orbit.phi=pose.phi;
+      if (pose.fitted) return fitView();
+      fitted=false;orbit.radius=pose.scale*diagonal;
+      orbit.target.fromArray(pose.shift).multiplyScalar(diagonal).add(center);
+      applyCamera();
+    },
     fit: fitView,
     setWireframe: function (on) {
       meshMaterial.wireframe = !!on;
@@ -26663,6 +26807,13 @@ function createViewer(container, model, callbacks) {
     pickSketch: pickSketchFromRay,
     updateSketchLabels: updateSketchLabelVisibility,
     setSamplePoints: setSamplePoints,
+    hideParts: hideParts,
+    setMeasuring: function (on) {
+      measuring = !!on;
+      select(null);
+      setSamplePoints([]);
+      sampleFaceIndex = -1;
+    },
     getSamplePoints: function () { return samplePoints.slice(); },
     getSampleFaceIndex: function () { return sampleFaceIndex; },
     getCapState: function () {
@@ -27601,10 +27752,212 @@ function disabledToolButton(label, active, onClick, disabled, title) {
 /* preview body                                                        */
 /* ------------------------------------------------------------------ */
 
+// Both DSH entry points mount this viewer. A single stream belongs to the
+// draft tab, not to each document or WebGL canvas.
+var liveStyles = [
+  '.sw-desk,.sw-tools{--sw-line:color-mix(in srgb,currentColor 15%,transparent);--sw-accent:light-dark(#006c64,#65ddcf);--sw-tint:color-mix(in srgb,var(--sw-accent) 11%,transparent);--sw-bg:var(--color-bg-elevated,Canvas);font-size:12px;line-height:1.45;color:inherit;min-width:0}',
+  '.sw-desk{display:flex;flex-direction:column;width:100%;height:100%;min-height:0;overflow:hidden}',
+  '.sw-desk *,.sw-tools *{box-sizing:border-box}',
+  '.sw-modes,.sw-line,.sw-tools-bar,.sw-tree-head{display:flex;align-items:center;gap:5px;min-width:0}',
+  '.sw-modes{border-bottom:1px solid var(--sw-line);padding:5px 8px;flex-shrink:0}',
+  '.sw-ctl{white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;gap:4px;font:inherit;padding:3px 7px;color:inherit;cursor:pointer;background:none;border:1px solid transparent;border-radius:5px;min-height:25px}',
+  '.sw-ctl:focus-visible{outline:2px solid var(--sw-accent)}.sw-ctl:hover:not(:disabled){background:color-mix(in srgb,currentColor 8%,transparent)}',
+  '.sw-ctl[aria-pressed=true],.sw-ctl.sw-cta{background:var(--sw-tint);color:var(--sw-accent);font-weight:600}',
+  '.sw-ctl:disabled{opacity:.45;cursor:default}.sw-ctl.sw-bordered{border-color:var(--sw-line)}',
+  '.sw-flex{flex:1;min-width:0;min-height:0;position:relative}.sw-ellipsis{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;min-width:0}',
+  '.sw-meta{font-size:11px;opacity:.77;font-variant-numeric:tabular-nums}.sw-line{flex-wrap:wrap}.sw-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor}',
+  '.sw-runtime{border-bottom:1px solid var(--sw-line);padding:6px 10px;background:color-mix(in srgb,currentColor 2%,transparent);flex-shrink:0}',
+  '.sw-metrics{padding:2px 0;column-gap:10px}.sw-ok{color:var(--sw-accent)}.sw-warn{color:light-dark(#96430d,#ffc077)}.sw-bad{color:light-dark(#ae2538,#ff9c9c)}',
+  '.sw-live-select{padding:7px 9px;border-bottom:1px solid var(--sw-line);position:relative}.sw-choices,.sw-part-tree{position:absolute;z-index:50;left:7px;right:7px;top:calc(100% - 2px);overflow:auto;max-height:min(48vh,340px);padding:4px;border-radius:8px;border:1px solid var(--sw-line);background:var(--sw-bg);box-shadow:0 6px 22px #0002}',
+  '.sw-item{display:block;text-align:left;max-width:100%;width:100%;padding:7px 8px;border-bottom:1px solid var(--sw-line);white-space:normal}.sw-item:last-child{border-bottom:none}',
+  '.sw-tag{font-size:11px;padding:1px 5px;border-radius:4px;background:color-mix(in srgb,currentColor 7%,transparent)}',
+  '.sw-empty{display:grid;place-content:center;text-align:center;height:100%;padding:24px;gap:8px}',
+  '.sw-tools{position:absolute;top:0;left:0;right:0;z-index:24;pointer-events:none}.sw-tools-bar{background:var(--sw-bg);gap:2px;flex-wrap:wrap;padding:4px 6px;pointer-events:auto;border-bottom:1px solid var(--sw-line)}',
+  '.sw-tools-bar .sw-ctl{padding:3px 5px;font-size:11.5px}.sw-tools-bar select{max-width:94px;color:inherit;background:var(--sw-bg);border:1px solid var(--sw-line);border-radius:5px;font-size:12px;padding:4px}',
+  '.sw-part-tree{pointer-events:auto;right:auto;width:min(290px,calc(100% - 14px));max-height:min(44vh,380px);font-size:12px;top:calc(100% + 3px)}',
+  '.sw-part-row{display:flex;align-items:center;gap:5px;cursor:pointer;min-width:0;padding:4px}.sw-part-row:hover{background:var(--sw-tint)}.sw-part-row input{accent-color:var(--sw-accent);margin:0}.sw-part-tree details>summary{cursor:pointer;display:flex;align-items:center}.sw-part-tree details>summary:before{content:"▸"}.sw-part-tree details[open]>summary:before{content:"▾"}.sw-tree-head{position:sticky;top:-4px;z-index:1;background:var(--sw-bg);padding:3px 5px;border-bottom:1px solid var(--sw-line)}',
+  '.sw-activity{overflow-wrap:anywhere;max-height:52px;overflow:auto;font-size:11px}.sw-measure{font-variant-numeric:tabular-nums}',
+  '.sw-desk .sw3d-root{min-height:0!important}.sw-desk-body{display:flex;flex-direction:column;min-height:0;height:100%;overflow:hidden}',
+  '.sw3d-root{container-type:inline-size}.sw-tools .sw3d-toolbar{max-height:45vh;overflow-y:auto}.sw-stats{font-variant-numeric:tabular-nums}',
+  '@container (max-width:380px){.sw-tools-bar{gap:1px;padding-inline:3px}.sw-tools-bar .sw-ctl{padding-inline:3px}.sw-tools-bar select{padding-inline:1px}.sw-stats .sw-optional{display:none}}',
+].join('\n');
+
+function ctl(label, click, opts) {
+  opts = opts || {};
+  return h('button', {type:'button',className:'sw-ctl '+(opts.className || ''),title:opts.title || (typeof label==='string'?label:undefined),
+    'aria-pressed':opts.active, 'aria-label':opts.aria, disabled:opts.disabled, onClick:click, key:opts.key},label);
+}
+
+async function swRequest(route,body) {
+  var options = body ? {method:'POST', headers:{'content-type':'application/json'},body:JSON.stringify(body)} : {};
+  var response = await fetch('/sw3d/'+route,options);
+  var data = await response.json();
+  if (!response.ok || !data.ok) throw Error(data.message || data.error || data.code || 'SW 服务不可用');
+  return data;
+}
+
+function swElapsed(row) {
+  var date = new Date(row.updatedAt);
+  if (!isFinite(date.getTime())) return '';
+  return date.toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+}
+
+function Badges(props) {
+  var row=props.item, s=row.summary || {}, stale=row.stale, verified=s.verifyPass;
+  return h('div',{className:'sw-line sw-meta',style:{marginTop:3}},
+    h('span',null,({part:'零件',assembly:'装配体',step:'STEP'})[row.kind]),
+    h('span',null,swElapsed(row)),
+    stale ? h('span',{className:'sw-tag sw-warn'},row.available?'待刷新':'待生成') : null,
+    !stale && typeof verified==='boolean' ? h('span',{className:'sw-tag '+(verified?'sw-ok':'sw-bad')},verified?'复核通过':'复核失败') : null,
+    !stale && s.interferenceCount!=null ? h('span',{className:'sw-tag '+(s.interferenceCount?'sw-bad':'')},'干涉 '+s.interferenceCount) : null,
+    !stale && s.maxAngleError!=null ? h('span',{className:'sw-tag'},'角差 '+(s.maxAngleError>0 && s.maxAngleError<0.0001?'<0.0001':Number(s.maxAngleError.toFixed(4)))+'°') : null);
+}
+
+function SwDraftView(props) {
+  var storageKey = 'dsh.engineering.draft-view.v1';
+  var [choice,setChoice] = React.useState(function(){
+    try { var v=localStorage.getItem(storageKey); if (v==='sw' || v==='draft') return v; } catch(e) {}
+    return '';
+  });
+  var [live,setLive]=React.useState(null), [lost,setLost]=React.useState(false);
+  var [pin,setPin]=React.useState(''), [expanded,setExpanded]=React.useState(false);
+  var [waiting,setWaiting]=React.useState(false), [error,setError]=React.useState('');
+  var revision=React.useRef(0);
+  function choose(key) {
+    setChoice(key);
+    try {localStorage.setItem(storageKey,key);}catch(e){}
+  }
+  React.useEffect(function(){
+    var active=true, stream, interval, last=0, polling=false;
+    function accept(value){
+      if (!active || !value || !value.ok) return;
+      revision.current++;
+      last=Date.now();
+      setLive(value);
+      setLost(false);
+    }
+    function poll(){
+      if (polling || !active) return;
+      polling=true;
+      var token=revision.current;
+      swRequest('live/state').then(function(s){if(token===revision.current)accept(s);})
+        .catch(function(){if(active && token===revision.current) setLost(true);})
+        .finally(function(){polling=false;});
+    }
+    poll();
+    try {
+      stream=new EventSource('/sw3d/live/events');
+      stream.addEventListener('sw-live',function(ev){try{accept(JSON.parse(ev.data));}catch(e){poll();}});
+      stream.onerror=function(){if(active){setLost(true);poll();}};
+    }catch(e){}
+    interval=setInterval(function(){if(!stream || stream.readyState!==1 || Date.now()-last>30000)poll();},4000);
+    return function(){active=false;clearInterval(interval);if(stream)stream.close();};
+  },[]);
+  var status=live?.status || {}, sw=live?.sw || {}, items=live?.items || [];
+  var active=!!(status.state && status.state!=='idle') || !!sw.locked;
+  var recent=live?.latest && Date.now()-Date.parse(live.latest.updatedAt)<7*86400000;
+  var mode=choice || (active || recent ? 'sw':'draft');
+  var pinned=pin && items.find(function(row){return row.id===pin;});
+  var item=pinned || items[0];
+  React.useEffect(function(){if(pin && live && !pinned)setPin('');},[pin,live,pinned]);
+  function retire(){
+    if (!live?.canRetire || waiting) return;
+    setWaiting(true);setError('');
+    swRequest('sw-retire',{expectedPid:sw.backgroundPid}).then(function(){return swRequest('live/state');})
+      .then(function(state){revision.current++;setLive(state);}).catch(function(e){setError(e.message);})
+      .finally(function(){setWaiting(false);});
+  }
+  var stage=({compile:'编译',waiting:'等待 SW',starting:'启动',connecting:'连接',opening:'只读打开',modeling:'建模',preview:'导出预览',verify:'检查配合与干涉'})[status.stage];
+  var label=waiting?'正在关闭':active?(status.mode==='on-demand'?'生成预览':status.state==='verifying'?'验尸中':status.state==='running'?'建模中':'使用中')
+    :sw.ok===false?'连接失败':!sw.running?'未启动':sw.documentCount||sw.hasDocuments?'有文档打开':'空闲';
+  var content=h('div',{className:'sw-desk-body'},
+    h('div',{className:'sw-runtime'},
+      h('div',{className:'sw-line'},
+        h('strong',{className:sw.running||active?'sw-ok':''},h('span',{className:'sw-dot'}),' SW '+label),
+        sw.backgroundPid?h('span',{className:'sw-meta'},'PID '+sw.backgroundPid):null,
+        h('span',{className:'sw-flex'}),
+        ctl(waiting?'正在释放…':'关闭空闲后台 SW',retire,{disabled:waiting||lost||!live?.canRetire,className:'sw-bordered',
+          title:'只释放本插件的空闲实例。'+(live?.idleMinutes?'空闲 '+live.idleMinutes+' 分钟后自动关闭。':'')})),
+      h('div',{className:'sw-line sw-meta sw-metrics'},
+        sw.memoryMB!=null?h('span',null,'内存 '+sw.memoryMB.toLocaleString()+' MB'):null,
+        sw.gdi!=null?h('span',null,'GDI '+sw.gdi):null,
+        h('span',{title:(sw.foregroundPids || []).join(', ')},sw.foregroundPids?.length?'前台 / 其他桌面 '+sw.foregroundPids.length+' 个':'未检测到其他 SW'),
+        sw.journalWarning?h('span',{className:'sw-warn',title:'本后台会话无法创建日记文件，已确认 SW 提示。'},'后台自动恢复不可用'):null,
+        lost?h('span',{className:'sw-warn'},'重新连接中…'):null),
+      active && stage?h('div',{className:'sw-activity sw-ok',title:status.target},stage+' · '+baseNameOf(status.target||'')+(status.queued?' · 等待 '+status.queued:'')):null,
+      (error || sw.error || status.lastError)?h('div',{className:'sw-activity sw-bad'},error || sw.error || status.lastError):null),
+    item ? h('div',{className:'sw-live-select',onKeyDown:function(e){if(e.key==='Escape')setExpanded(false);}},
+      h('div',{className:'sw-line',style:{flexWrap:'nowrap'}},
+        h('button',{type:'button',className:'sw-ctl sw-flex','aria-expanded':expanded,style:{justifyContent:'flex-start',paddingLeft:0},title:item.modelPath,onClick:function(){setExpanded(!expanded);}},
+          h('strong',{className:'sw-ellipsis'},item.name),h('span',{className:'sw-meta'},' · '+items.length+' '+(expanded?'▴':'▾'))),
+        ctl('跟随最新',function(){setPin('');setExpanded(false);},{active:!pinned}),
+        ctl('钉住',function(){setPin(pinned?'':item.id);setExpanded(false);},{active:!!pinned})),
+      h(Badges,{item:item}),
+      item.previewWarning?h('div',{className:'sw-warn sw-activity'},item.previewWarning):null,
+      !item.stale && item.summary?.failures?.length?h('div',{className:'sw-bad sw-activity'},item.summary.failures.join(' · ')):null,
+      expanded?h('div',{className:'sw-choices'},items.map(function(row){
+        return ctl(h(React.Fragment,null,h('strong',{className:'sw-ellipsis',style:{display:'block'}},row.name),
+          h('div',{className:'sw-meta sw-ellipsis'},row.workDir),h(Badges,{item:row})),
+          function(){setPin(row.id);setExpanded(false);},{key:row.id,className:'sw-item',title:row.modelPath,active:row.id===item.id});
+      })):null) : null,
+    h('div',{className:'sw-flex'},
+      item?h(ViewerBody,{key:item.id,modelPath:item.modelPath,revision:item.previewStamp || item.updatedAt,stale:item.stale,busy:active}):
+      h('div',{className:'sw-empty'},h('strong',null,active?'等待首个模型保存':'还没有 SW 成果'),
+        h('div',{className:'sw-meta'},'保存或复核后会自动显示。也可以从文件树打开已有模型。'))));
+  return h('div',{className:'sw-desk'},h('style',null,liveStyles),
+    h('div',{className:'sw-modes'},
+      ctl('SW 实时成果'+(active && mode!=='sw'?' ●':''),function(){choose('sw');},{active:mode==='sw'}),
+      ctl('概念草稿 (.draftboard)',function(){choose('draft');},{active:mode==='draft'})),
+    h('div',{className:'sw-flex'},mode==='sw'?content:props.children));
+}
+
+function PartPicker(props) {
+  var parts=props.parts, hidden=new Set(props.hidden);
+  var [filter,setFilter]=React.useState('');
+  var children = new Map();
+  parts.forEach(function(p){
+    if (!children.has(p.parent)) children.set(p.parent,[]);
+    children.get(p.parent).push(p);
+  });
+  function leaves(part) {
+    return part.assembly ? (children.get(part.id)||[]).flatMap(leaves) : [part.id];
+  }
+  function hide(ids, off){
+    var next=new Set(hidden);
+    ids.forEach(function(id){if(off)next.add(id);else next.delete(id);});
+    props.change(Array.from(next));
+  }
+  function draw(part){
+    var ids=leaves(part);
+    var visible=ids.filter(function(id){return !hidden.has(id);}).length;
+    var name=part.name+' · '+part.id;
+    var row=h('label',{className:'sw-part-row',title:name},
+      h('input',{type:'checkbox',checked:visible>0,ref:function(el){if(el)el.indeterminate=visible>0 && visible<ids.length;},
+        onChange:function(e){hide(ids,!e.target.checked);}}),
+      h('span',{className:'sw-ellipsis'},name),part.assembly?h('span',{className:'sw-meta'},visible+'/'+ids.length):null);
+    return part.assembly?h('details',{key:part.id},h('summary',null,row),h('div',{style:{paddingLeft:12}},(children.get(part.id)||[]).map(draw))):
+      h('div',{key:part.id},row);
+  }
+  var entries=filter?parts.filter(function(p){return !p.assembly && p.name.toLowerCase().includes(filter.toLowerCase());}):(children.get(0)||[]);
+  return h('div',{className:'sw-part-tree',onKeyDown:function(e){if(e.key==='Escape')props.close();}},
+    h('div',{className:'sw-tree-head'},h('input',{className:'sw-flex',placeholder:'查找零件',value:filter,
+      style:{padding:4,borderRadius:4,fontSize:12,background:'transparent',color:'inherit',border:'1px solid var(--sw-line)'},
+      onChange:function(e){setFilter(e.target.value);}}),
+      ctl('全部显示',function(){props.change([]);}),ctl('×',props.close,{title:'收起零件树',aria:'收起零件树'})),
+    entries.map(draw));
+}
+
+function readout(points) {
+  if (points.length<2) return points.length?'选择第二个点':'选择第一个点';
+  var delta=points[1].map(function(x,i){return x-points[0][i];});
+  return Math.hypot.apply(Math,delta).toFixed(3)+' mm  ·  ΔXYZ '+delta.map(function(x){return x.toFixed(2);}).join(' / ');
+}
+
 function ViewerBody(props) {
   var waitHook = React.useState(false);
   var pathWaitedOut = waitHook[0], setPathWaitedOut = waitHook[1];
   var pathInfo = usePathResolution(props, pathWaitedOut);
+  if (props.modelPath) pathInfo={phase:'ready',path:props.modelPath,absolute:true};
   var absPath = pathInfo.phase === 'ready' ? pathInfo.path : '';
   var fileName = baseNameOf(absPath) || baseNameOf(props && props.resourceAddress) || '当前文件';
   var fileExt = extOfPath(absPath).toUpperCase();
@@ -27677,6 +28030,29 @@ function ViewerBody(props) {
   var engineRef = React.useRef(null);
   var modelRef = React.useRef(null);
   var loadedRef = React.useRef('');
+  var [hidden,setHidden]=React.useState([]), [tree,setTree]=React.useState(false);
+  var [more,setMore]=React.useState(false), [measure,setMeasure]=React.useState(false), [points,setPoints]=React.useState([]);
+  var [generating,setGenerating]=React.useState(false), [generationError,setGenerationError]=React.useState('');
+  var cameraRef=React.useRef(null);
+  function updateHidden(ids) {
+    setHidden(ids);
+    setPoints([]);
+    if (engineRef.current) {
+      var visible=engineRef.current.hideParts(ids,annotated);
+      setStats(Object.assign({},modelRef.current.stats,visible));
+    }
+  }
+  function toggleMeasure() {
+    if (engineRef.current) engineRef.current.setMeasuring(!measure);
+    setMeasure(!measure);setPoints([]);setSamples([]);
+  }
+  function generate() {
+    if (generating || props.busy) return;
+    setGenerating(true);setGenerationError('');
+    swRequest('live/generate',{path:info?.path || absPath}).then(function(){
+      if (!props.modelPath) setReloadToken(function(x){return x+1;});
+    }).catch(function(err){setGenerationError(err.message);}).finally(function(){setGenerating(false);});
+  }
   var uiRef = React.useRef(null);
   uiRef.current = {
     wireframe: wireframe,
@@ -27745,7 +28121,10 @@ function ViewerBody(props) {
       });
       if (!reportedFailed) {
         reportedFailed = true;
-        try { if (content && isFn(content.failed)) content.failed(); } catch (e) { /* ignore */ }
+        try {
+          if (code==='NO_PREVIEW_SIDECAR') { if (content && isFn(content.loaded)) content.loaded('sw:pending'); }
+          else if (content && isFn(content.failed)) content.failed();
+        } catch (e) { /* ignore */ }
       }
     }
 
@@ -27775,6 +28154,7 @@ function ViewerBody(props) {
     setAnnotationCount(0);
     // 换文件/重试时先复位：否则上一份草图视图会让新加载的实体模型也带着禁用态
     setIsSketchOnly(false);
+    setHidden([]);setMeasure(false);setPoints([]);setGenerationError('');
 
     loadModelData(absPath, {
       fileName: fileName,
@@ -27792,6 +28172,7 @@ function ViewerBody(props) {
       var isSketchOnly = !!(model && model.sketchOnly);
       setIsSketchOnly(isSketchOnly);
       engine = createViewer(canvasRef.current, model, {
+        onMeasure: function (list) { if (!cancelled) setPoints(list); },
         onSelect: function (sel) {
           if (cancelled) return;
           setSelection(sel);
@@ -27833,7 +28214,7 @@ function ViewerBody(props) {
       engine.setWireframe(!!ui.wireframe);
       engine.setEdgesVisible(ui.edgesVisible !== false);
       engine.setView(ui.view || 'iso');
-      engine.fit();
+      if (cameraRef.current?.path===absPath) engine.restoreCamera(cameraRef.current.view);
       // 重建 viewer 后按当前开关恢复草图叠加层（否则改精度/重试会把叠加层弄丢）
       try {
         if (ui.sketchOn && ui.sketchPayload && isFn(engine.setSketches)) engine.setSketches(ui.sketchPayload);
@@ -27876,16 +28257,8 @@ function ViewerBody(props) {
       var message = (e && e.message) || '3D 预览加载失败';
       var hint = (e && e.hint) || '';
       var code = (e && e.code) || 'LOAD_FAILED';
-      if (code === 'NO_MESH_SOURCE') {
-        // 旧文案只会把人推去「导出 STEP」，对零实体件是死循环。现在分两种情况说清：
-        //  - 有非草图特征（拉伸/切除…）：先 build 出实体再 deliver，deliver 才可能成功；
-        //  - 只有草图：永远导不出 STEP 几何，唯一出路是先把它拉成实体。
-        hint = (hint ? hint + '\n' : '') +
-          '想看到实体：先在 SOLIDWORKS 里把草图拉伸成实体，再让 agent 执行 deliver 导出 STEP。\n' +
-          '如果这个设计本来就只有草图（零实体），它永远导不出 STEP 几何 —— 反复 deliver 不会有结果。';
-      }
       if (!hint) {
-        hint = '可以点击「重试」；若仍然失败，先确认文件本身是否完整（原生件需要同目录同名 STEP，或先导出 STEP）。';
+        hint = '可重试读取，或从文件树重新打开模型。';
       }
       fail(message, hint, code);
     });
@@ -27893,6 +28266,7 @@ function ViewerBody(props) {
       cancelled = true;
       clearHardTimer();
       if (engineRef.current) {
+        cameraRef.current={path:absPath,view:engineRef.current.cameraState()};
         try { engineRef.current.dispose(); } catch (e) { /* ignore */ }
         engineRef.current = null;
       }
@@ -27901,7 +28275,7 @@ function ViewerBody(props) {
       loadedRef.current = '';
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [absPath, reloadToken, precisionToken, precision, pathInfo.phase, pathInfo.base]);
+  }, [absPath, reloadToken, precisionToken, precision, pathInfo.phase, pathInfo.base, props.revision]);
 
   /* ---- keep the imperative viewer in sync with the UI state ---- */
   React.useEffect(function () {
@@ -27996,6 +28370,7 @@ function ViewerBody(props) {
   /** 面板/宿主给来的“源”说明，进标注文本让 agent 知道几何从哪来。 */
   function sourceNoteOf() {
     if (!info || !info.meshSource) return '';
+    if (info.meshSource === 'sidecar-step') return info.stale ? '上次 SW 快照' : 'SW 快照';
     if (info.meshSource === 'sibling-step') return '源：同名STEP of ' + fileName;
     if (info.meshSource === 'fallback-step' && info.sibling) return '源：兜底STEP ' + baseNameOf(info.sibling);
     return '';
@@ -28503,10 +28878,10 @@ function ViewerBody(props) {
     if (!PRECISION_TIERS[name] || name === precision) return;
     setPrecision(name);
     setPrecisionToken(function (prev) { return prev + 1; });
-    setNotice('切换精度：' + PRECISION_TIERS[name].label + '（deflaction ' + PRECISION_TIERS[name].deflection + '）');
+    setNotice('精度' + PRECISION_TIERS[name].label + '，弦高 ' + PRECISION_TIERS[name].deflection + ' mm');
   }
 
-  var toolbar = h('div', { style: UI.toolbar, className: 'sw3d-toolbar' },
+  var toolbar = h('div', { style: Object.assign({},UI.toolbar,{position:'relative',left:0,top:0,right:0,overflowX:'auto',background:'var(--sw-bg)',pointerEvents:'auto'}), className: 'sw3d-toolbar' },
     h('div', { style: UI.group },
       toolButton('等轴测', view === 'iso', function () { setView('iso'); }, '等轴测视图'),
       toolButton('前', view === 'front', function () { setView('front'); }, '前视图'),
@@ -28704,14 +29079,17 @@ function ViewerBody(props) {
   if (loadState.phase === 'ready') {
     var precisionLabel = (PRECISION_TIERS[precision] && PRECISION_TIERS[precision].label) || precision;
     // 草图视图不报「三角形 0 · 面 0 · 边 0」（那看着像解析失败），改报草图/折线数
-    statusBar = h('div', { style: UI.statusBar },
-      h('span', null, fileName),
+    var solidCount=modelRef.current?.header?.solidCount;
+    statusBar = h('div', { style: UI.statusBar, className:'sw-stats' },
+      props.modelPath ? null : h('span', {className:'sw-optional sw-ellipsis'}, fileName),
+      hidden.length ? h('span', null, (modelRef.current.header.partCount-hidden.length) + '/' + modelRef.current.header.partCount + ' 件') :
+        solidCount ? h('span', null, solidCount + ' 实体') : null,
       isSketchOnly
         ? h('span', null, '· 草图视图：草图 ' + ((stats && stats.sketchCount) || 0) +
             ' 条 · 折线 ' + ((stats && stats.polylineCount) || 0) + ' 条 · 无实体')
         : (stats ? h('span', null, '· 三角形 ' + stats.triangleCount + ' · 面 ' + stats.faceCount + ' · 边 ' + stats.edgeCount) : null),
       isSketchOnly ? null : h('span', null, '· 精度 ' + precisionLabel),
-      info && info.cached && info.cached.hit ? h('span', null, '· 缓存命中') : null,
+      info && info.cached && info.cached.hit ? h('span', {className:'sw-optional'}, '· 缓存命中') : null,
       annotationCount ? h('span', null, '· 标注 ' + annotationCount) : null
     );
   }
@@ -28772,6 +29150,12 @@ function ViewerBody(props) {
         h('div', { style: UI.loadingDetail }, loadingDetail)
       )
     );
+  } else if (loadState.code === 'NO_PREVIEW_SIDECAR') {
+    overlay=h('div',{className:'sw-tools',style:Object.assign({},UI.overlay,{flexDirection:'column',gap:9,textAlign:'center'})},
+      h('strong',null,fileName),h('span',{className:'sw-meta'},'生成快照后自动关闭只读文档，原文件保持不变。'),
+      ctl(generating?'正在生成…':'后台只读生成 3D 预览',generate,{className:'sw-cta',disabled:generating||props.busy}),
+      props.busy?h('span',{className:'sw-warn'},'后台正在处理其他任务'):null,
+      generationError?h('div',{className:'sw-bad sw-activity'},generationError):null);
   } else if (loadState.phase === 'error') {
     var pathDetail = null;
     if (loadState.panelPath || loadState.sentPath || loadState.rawAddress) {
@@ -28789,16 +29173,39 @@ function ViewerBody(props) {
         pathDetail,
         loadState.code ? h('div', { style: UI.errorCode }, '错误码：' + loadState.code) : null,
         h('div', { style: UI.btnRow },
-          h('button', { type: 'button', style: UI.btnPrimary, onClick: retry }, '重试')
-        )
+          h('button', { type: 'button', style: UI.btnPrimary, onClick: retry }, '重试'),
+          info?.canGenerate?ctl(generating?'生成中…':'后台刷新预览',generate,{disabled:generating||props.busy}):null
+        ), generationError?h('div',{style:UI.errorMessage},generationError):null
       )
     );
   }
 
+  var parts=modelRef.current?.header?.parts || [];
+  var needsRefresh=props.stale || info?.stale || info?.meshSource==='fallback-step';
+  var controls=h('div',{className:'sw-tools'},
+    h('div',{className:'sw-tools-bar'},
+      parts.length>1?ctl('零件树'+(hidden.length?' ('+hidden.length+')':''),function(){setTree(!tree);setMore(false);},{active:tree}):null,
+      h('select',{'aria-label':'视角',value:view,onChange:function(e){setView(e.target.value);}},
+        [['iso','等轴测'],['front','前视'],['top','俯视'],['right','右视']].map(function(pair){return h('option',{value:pair[0],key:pair[0]},pair[1]);})),
+      ctl('适配',function(){engineRef.current?.fit();}),
+      ctl('剖切',function(){setSection(Object.assign({},section,{enabled:!section.enabled}));},{active:section.enabled,disabled:isSketchOnly}),
+      ctl('量测',toggleMeasure,{active:measure,disabled:isSketchOnly,title:'依次选择两点，显示直线距离与 XYZ 差值'}),
+      ctl(info?.canGenerate?(generating?'生成中…':'后台刷新预览'):'刷新',info?.canGenerate?generate:retry,
+        {disabled:generating||!!(props.busy&&info?.canGenerate),className:needsRefresh?'sw-cta':'',title:info?.canGenerate?'后台只读重建 STEP 快照':'重新加载网格'}),
+      ctl('更多',function(){setMore(!more);setTree(false);},{active:more})),
+    section.enabled?h('div',{className:'sw-tools-bar'},['x','y','z'].map(function(axis){
+      return ctl(axis.toUpperCase(),function(){setSection(Object.assign({},section,{axis:axis}));},{key:axis,active:section.axis===axis});
+    }),h('input',{type:'range',className:'sw-flex',min:0,max:100,value:section.t,'aria-label':'剖切位置',onChange:function(e){setSection(Object.assign({},section,{t:Number(e.target.value)}));}}),
+    ctl('翻转',function(){setSection(Object.assign({},section,{flip:!section.flip}));},{active:section.flip}),
+    ctl('封盖',function(){setCapEnabled(!capEnabled);},{active:capEnabled})):null,
+    measure?h('div',{className:'sw-tools-bar sw-measure'},h('span',{className:'sw-flex'},readout(points)),ctl('清空',function(){setPoints([]);engineRef.current?.setSamplePoints([]);})):null,
+    needsRefresh||generationError?h('div',{className:'sw-tools-bar sw-warn sw-activity'},generationError || (info?.meshSource==='fallback-step'?'正在显示相似文件 '+baseNameOf(info.sibling)+'，可生成当前模型的快照。':'原生模型已更新，当前显示上次快照。')):null,
+    tree&&parts.length>1?h(PartPicker,{parts:parts,hidden:hidden,change:updateHidden,close:function(){setTree(false);}}):null,
+    more?toolbar:null);
   return h('div', { className: 'sw3d-root', style: UI.root },
-    h('style', null, SW3D_CSS),
-    h('div', { ref: canvasRef, style: UI.canvasHost, className: 'sw3d-canvas-host' }),
-    loadState.phase !== 'error' ? toolbar : null,
+    h('style', null, SW3D_CSS+'\n'+liveStyles),
+    h('div', { ref: canvasRef, style: Object.assign({},UI.canvasHost,{top:'35px',bottom:'21px'}), className: 'sw3d-canvas-host' }),
+    loadState.phase === 'ready' ? controls : null,
     card,
     sketchSelectionBar,
     statusBar,
@@ -28964,11 +29371,22 @@ function apply(ctx) {
 }
 
 var plugin = {
-  inject: ['documentPreviews', 'slots'],
+  // F7: `locale` must be listed here too. scripts/build-client.mjs passes the
+  // sub-client's inject list (minus `slots`) to `ctx.inject(extra, ...)`, and
+  // Cordis only exposes services named in that list; `dsh.client.inject` in
+  // package.json is informational and grants nothing. Without this entry the
+  // ctx.locale read below throws and is swallowed, so the dictionary is never
+  // registered and the UI stays on the Chinese fallback.
+  inject: ['documentPreviews', 'slots', 'locale'],
   apply: apply,
 };
 plugin.__test = SW3D_TEST;
 plugin.__test.ViewerBody = ViewerBody;
+plugin.__test.visibleGeometry = visibleGeometry;
+plugin.__test.SwDraftView = SwDraftView;
+// The unified loader materializes both factories before registering any tabs.
+// The standalone draft client continues to work without this optional bridge.
+window[Symbol.for('dsh.engineering.sw-draft-view')] = SwDraftView;
 plugin.__test.RebuildAction = RebuildAction;
 plugin.__test.apply = apply;
 
@@ -110374,10 +110792,70 @@ plugin.__test.UI = UI;
 });
 
     })
+    // ==================== SUB-CLIENT: dispatch (src/modules/dispatch/client.js) ====================
+    const dispatchEntry = captureSubModule('dispatch', () => {
+/** Engineering labels reflect prompt sections, independent of model selection or tool use. */
+window.__ModuleLoader__.load({
+  id: 'engineering-loaded-tags',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+    const slot = 'conversation.input.dock'
+    const css = [
+      '.eng-capabilities{display:flex;flex-wrap:wrap;align-items:center;gap:5px;box-sizing:border-box;width:100%;max-width:var(--dsh-composer-card-max-width,100%);margin:0 auto 7px;padding:0 5px;color:var(--dsw-alias-label-secondary,inherit);font:inherit;font-size:12px;line-height:1.45}',
+      '.eng-capabilities .eng-caption{display:inline-flex;align-items:center;gap:6px;margin-inline-end:4px}',
+      '.eng-capabilities .eng-caption:before{content:"";width:6px;height:6px;background:currentColor;border-radius:50%;opacity:.6}',
+      '.eng-capabilities[data-state="loaded"] .eng-caption:before{background:#169a71;opacity:1}',
+      '.eng-capabilities .eng-chip{max-width:100%;box-sizing:border-box;overflow-wrap:anywhere;padding:2px 8px;border-radius:6px;background:color-mix(in srgb,currentColor 7%,transparent);color:var(--dsw-alias-label-primary,inherit)}',
+    ].join('\n')
+
+    function LoadedTags({ sessionId }) {
+      const [record, setRecord] = React.useState(null)
+      React.useEffect(() => {
+        if (!/^eng-[a-z0-9-]{1,96}$/i.test(sessionId) || typeof EventSource !== 'function') return
+        const source = new EventSource('/api/engineering/loaded-tags?sessionId=' + encodeURIComponent(sessionId))
+        let open = true
+        source.onmessage = event => {
+          if (!open) return
+          let next
+          try { next = JSON.parse(event.data) } catch { return }
+          if (next?.sessionId !== sessionId) return
+          setRecord(['loaded', 'previous'].includes(next.state) && Array.isArray(next.tags) &&
+            next.tags.length > 0 && next.tags.every(tag => typeof tag === 'string') ? next : null)
+        }
+        // EventSource reconnects automatically. Never keep stale "loaded" badges across a disconnect.
+        source.onerror = () => { if (open) setRecord(null) }
+        return () => { open = false; source.close() }
+      }, [sessionId])
+
+      if (!record || record.sessionId !== sessionId) return null
+      const caption = record.state === 'loaded' ? '已加载' : '上次加载'
+      return h(React.Fragment, null,
+        h('style', null, css),
+        h('div', { className:'eng-capabilities', 'data-state':record.state, role:'group',
+          'aria-label':caption + '的能力标签', 'aria-live':'polite' },
+          h('span', { className:'eng-caption' }, caption),
+          ...record.tags.map(tag => h('span', { className:'eng-chip', key:tag }, tag))))
+    }
+
+    return {
+      inject: ['slots'],
+      apply(ctx) {
+        ctx.slots.inject(slot, () => ctx.slots.register({
+          name:slot, id:'engineering-loaded-tags', order:15,
+          inject:sessionId => ({ sessionId }),
+        }, props => h(LoadedTags, { key:props.sessionId, sessionId:props.sessionId })))
+      },
+    }
+  },
+})
+
+    })
 
     const materialized = [
       ['freecad', freecadEntry],
       ['sw3d', sw3dEntry],
+      ['dispatch', dispatchEntry],
     ]
       .map(([label, entry]) => {
         if (!entry || typeof entry.factory !== 'function') return null

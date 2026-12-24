@@ -23,7 +23,7 @@ workspace {"action":"status"}
 | `BRIDGE_MISSING` | 第二段 | 桥接器没编译。跑 `node setup.mjs` |
 | `BRIDGE_EXITED` | 第二段 | 桥接器崩了。看 stderr；多半是本机 EPLAN 版本 API 不匹配 |
 | `HOST_NOT_READY` | 第三段 | 引导脚本没注册。跑 `node setup.mjs` 或桥接器 `install` |
-| `EPLAN_TIMEOUT` | 第三段 | 脚本没被调用或宿主抛异常。看 `C:\Users\Public\EPLAN\Data\eplan-mcp\bootstrap.log` |
+| `EPLAN_TIMEOUT` | 第三段 | 脚本没被调用或宿主抛异常。看 `%LOCALAPPDATA%\eplan-mcp\bootstrap.log`（旧版在 `C:\Users\Public\EPLAN\Data\eplan-mcp\`，升级后必须重装最新引导脚本） |
 
 ## 全新机器
 

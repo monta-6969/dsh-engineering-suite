@@ -1,24 +1,24 @@
-// F4（绕门后门 + 逃生口）与 F7（门禁熔断）的回归。
+// F4（绕门后门 + 逃生口）与 C2（2.0.0 拆组后 advanced_api 的 SaveAs/export）回归。
 //
-// 取证背景（四个会话里交付门被绕过：job submit op=save/export、extension.SaveAs、
-//   四个会话**全部**绕过过交付门：job submit op=save/export ×5、extension.SaveAs、
-//   SaveAs4+SaveAs、直连命名管道提交 save/export。结果「对」但审查永远没跑起来 ——
-//   用户说的「调用审查失败」就是这个。绕门之所以普遍，是因为门禁本身不可达；所以
-//   F4 必须和 F1/F2 同批上线，并且必须留一个显式的、留痕的 escape（force:"manual"）。
+// 取证背景：四个会话里交付门被绕过：job submit op=save/export、extension.SaveAs、
+// SaveAs4+SaveAs、直连命名管道提交 save/export。F4 的结论是「只有 deliver 能写文件」：
+// 未通过交付审批的 save/export 必须 GATE_BYPASS_REFUSED；逃生口是显式
+// force:"manual"（写 review/bypass.jsonl 留痕）。
 //
-// 另外 0bb49837 在一段程序里把 `inspect relations` + `deliver` 重复了 20 次，
-// 所以 F7 要在同一 (designId, checkCode) 连续硬失败 3 次后直接判「这条门禁不可达」。
+// 2.0.0 把 model 的 invoke/object/batch 迁到了 advanced_api 组；旧分类器只认
+// `/(^|__)model$/`，advanced_api 的 SaveAs/export 整类绕过。本测试按**真实工具名**
+// （从 TOOL_SPLITS 取 advanced_api）覆盖 invoke / object(call) / batch 三种写法。
 //
 // 这不依赖 SOLIDWORKS / broker：被拒的调用在进入 handler 之前就返回了，
-// 熔断用的是假 ctx 与假 live.json。
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+// 分类与判定用纯函数 + 假 live.json。
+import { readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   SAVE_MEMBERS, SAVE_OPS, checkSavePath, classifySaveCall, deliveryApproved,
 } from '../server/review-guard.mjs'
 import { bumpRevision, readLiveRecord, recordDeliveryApproval } from '../server/review-live.mjs'
-import { apply } from '../preset/review-gate.js'
+import { TOOL_SPLITS } from '../server/tool-face.mjs'
 import { openSession } from './lib/mcp.mjs'
 
 let passed = 0
@@ -39,6 +39,12 @@ const dirroot = mkdtempSync(join(tmpdir(), 'sw-gate-bypass-'))
 const image = join(dirroot, 'shot-01.png')
 writeFileSync(image, PNG_1x1)
 
+// 真实工具名从 TOOL_SPLITS 派生：不再手写一个已经不存在的老名字。
+const splitNames = Object.values(TOOL_SPLITS).flatMap((groups) => groups.map((group) => group.name))
+check('前置：TOOL_SPLITS 里有 advanced_api（invoke/object/batch 已迁走）', splitNames.includes('advanced_api'), splitNames)
+const advancedActions = TOOL_SPLITS.model.find((group) => group.name === 'advanced_api')?.actions ?? []
+check('前置：advanced_api 拥有 invoke / object / batch', ['invoke', 'object', 'batch'].every((a) => advancedActions.includes(a)), advancedActions)
+
 // ── F4（纯分类）：哪些调用是绕门写入 ─────────────────────────────────
 {
   check('SAVE_OPS 覆盖 save/export', SAVE_OPS.has('save') && SAVE_OPS.has('export'), [...SAVE_OPS])
@@ -51,17 +57,31 @@ writeFileSync(image, PNG_1x1)
     ['job export', 'job', { action: 'submit', op: 'export', args: { designId: 'd1' } }, true],
     ['job build（正常建模不该拦）', 'job', { action: 'submit', op: 'build', args: { designId: 'd1' } }, false],
     ['job status（不是写入）', 'job', { action: 'status', jobId: 'j1' }, false],
-    ['model invoke SaveAs4', 'model', { action: 'invoke', member: 'SaveAs4', designId: 'd1' }, true],
-    ['model invoke extension.SaveAs', 'model', { action: 'invoke', target: 'extension', member: 'SaveAs', designId: 'd1' }, true],
-    ['model invoke FeatureExtrusion3（正常调用）', 'model', { action: 'invoke', member: 'FeatureExtrusion3', designId: 'd1' }, false],
+    ['model invoke SaveAs4（旧入口，纯函数仍认）', 'model', { action: 'invoke', member: 'SaveAs4', designId: 'd1' }, true],
+    ['advanced_api invoke SaveAs4', 'advanced_api', { action: 'invoke', member: 'SaveAs4', designId: 'd1' }, true],
+    ['advanced_api invoke extension.SaveAs', 'advanced_api', { action: 'invoke', target: 'extension', member: 'SaveAs', designId: 'd1' }, true],
+    ['advanced_api invoke saveas4（小写）', 'advanced_api', { action: 'invoke', member: 'saveas4', designId: 'd1' }, true],
+    ['advanced_api invoke FeatureExtrusion3（正常调用）', 'advanced_api', { action: 'invoke', member: 'FeatureExtrusion3', designId: 'd1' }, false],
+    ['advanced_api object call SaveAs4', 'advanced_api', { action: 'object', objectAction: 'call', target: 'doc', member: 'SaveAs4', designId: 'd1' }, true],
+    ['advanced_api object get SaveAs4（get 不是存盘）', 'advanced_api', { action: 'object', objectAction: 'get', member: 'SaveAs4', designId: 'd1' }, false],
+    ['advanced_api object call GetTitle（正常调用）', 'advanced_api', { action: 'object', objectAction: 'call', member: 'GetTitle', designId: 'd1' }, false],
+    ['advanced_api batch export', 'advanced_api', { action: 'batch', ops: [{ op: 'export', args: { designId: 'd1' } }], designId: 'd1' }, true],
+    ['advanced_api batch invoke SaveAs4', 'advanced_api', { action: 'batch', ops: [{ op: 'invoke', args: { member: 'SaveAs4', target: 'doc', designId: 'd1' } }], designId: 'd1' }, true],
+    ['advanced_api batch object call SaveAs', 'advanced_api', { action: 'batch', ops: [{ op: 'object', args: { action: 'call', member: 'SaveAs', target: 'doc', designId: 'd1' } }], designId: 'd1' }, true],
+    ['advanced_api batch objectAction call SaveAs2（扁平写法）', 'advanced_api', { action: 'batch', ops: [{ op: 'object', args: { objectAction: 'call', member: 'SaveAs2', target: 'doc', designId: 'd1' } }], designId: 'd1' }, true],
+    ['advanced_api batch 只 build（正常）', 'advanced_api', { action: 'batch', ops: [{ op: 'build', args: { designId: 'd1' } }], designId: 'd1' }, false],
     ['task 里的 save', 'task', { action: 'run', tasks: [{ id: 'a', op: 'save', args: { designId: 'd1' } }] }, true],
     ['task 里只有 build', 'task', { action: 'run', tasks: [{ id: 'a', op: 'build', args: { designId: 'd1' } }] }, false],
-    ['model batch 里的 export', 'model', { action: 'batch', ops: [{ op: 'export', args: { designId: 'd1' } }], designId: 'd1' }, true],
+    ['model batch 里的 export（旧入口）', 'model', { action: 'batch', ops: [{ op: 'export', args: { designId: 'd1' } }], designId: 'd1' }, true],
   ]
   for (const [label, tool, args, expected] of cases) {
     const call = classifySaveCall(tool, args)
     check(`F4 分类：${label} → ${expected ? '绕门' : '放行'}`, (call !== null) === expected, call)
   }
+  const adv = classifySaveCall('mcp__sw__advanced_api', { action: 'invoke', member: 'SaveAs4', designId: 'd1' })
+  check('F4 分类：带 mcp__sw__ 前缀的 advanced_api 也认', adv?.path === 'advanced_api.invoke', adv)
+  check('F4 分类：advanced_api.object 的 path 是 advanced_api.object',
+    classifySaveCall('advanced_api', { action: 'object', objectAction: 'call', member: 'SaveAs4', designId: 'd1' })?.path === 'advanced_api.object')
 }
 
 // ── F4（判定）：未审批拒绝 / 审批后放行 / 改几何后再次拒绝 ─────────────
@@ -79,14 +99,39 @@ writeFileSync(image, PNG_1x1)
     /designId=lock-cover/.test(refused.error.message) && /最近一次通过的交付审查是 无/.test(refused.error.message),
     refused.error.detail)
 
+  // C2：advanced_api 的三条写路径都被同一个门拒
   const invokeCall = { action: 'invoke', target: 'doc', member: 'SaveAs4', designId }
-  const refusedInvoke = checkSavePath({ dataDir, clientId: 'mcp:111', toolName: 'model', args: invokeCall })
-  check('F4 SaveAs4 也被拒（同一个门，不是按工具分开写的）',
+  const refusedInvoke = checkSavePath({ dataDir, clientId: 'mcp:111', toolName: 'advanced_api', args: invokeCall })
+  check('F4 SaveAs4（advanced_api.invoke）被拒（同一个门）',
     refusedInvoke.ok === false && refusedInvoke.error.code === 'GATE_BYPASS_REFUSED', refusedInvoke.error?.code)
+  check('F4 拒绝 detail 记的是真实工具路径 advanced_api.invoke', refusedInvoke.error?.detail?.path === 'advanced_api.invoke',
+    refusedInvoke.error?.detail)
+  const objectCall = { action: 'object', objectAction: 'call', target: 'doc', member: 'SaveAs4', designId }
+  const refusedObject = checkSavePath({ dataDir, clientId: 'mcp:111', toolName: 'advanced_api', args: objectCall })
+  check('F4 SaveAs4（advanced_api.object call）被拒',
+    refusedObject.ok === false && refusedObject.error.code === 'GATE_BYPASS_REFUSED'
+      && refusedObject.error.detail?.path === 'advanced_api.object', refusedObject.error?.detail)
+  const batchCall = {
+    action: 'batch', designId,
+    ops: [
+      { op: 'invoke', args: { target: 'doc', member: 'SaveAs4', designId } },
+      { op: 'export', args: { designId } },
+    ],
+  }
+  const refusedBatch = checkSavePath({ dataDir, clientId: 'mcp:111', toolName: 'advanced_api', args: batchCall })
+  check('F4 advanced_api.batch 混合步骤被拒（invoke SaveAs4 + export）',
+    refusedBatch.ok === false && refusedBatch.error.code === 'GATE_BYPASS_REFUSED'
+      && refusedBatch.error.detail?.path === 'advanced_api.batch', refusedBatch.error?.detail)
 
   const noId = checkSavePath({ dataDir, clientId: 'mcp:111', toolName: 'job', args: { action: 'submit', op: 'save', args: {} } })
   check('F4 绕门调用缺 designId → DESIGN_ID_REQUIRED（与桥接器同码）',
     noId.ok === false && noId.error.code === 'DESIGN_ID_REQUIRED', noId.error?.code)
+  const noIdAdv = checkSavePath({
+    dataDir, clientId: 'mcp:111', toolName: 'advanced_api',
+    args: { action: 'invoke', target: 'doc', member: 'SaveAs4' },
+  })
+  check('F4 advanced_api 缺 designId → DESIGN_ID_REQUIRED', noIdAdv.ok === false && noIdAdv.error.code === 'DESIGN_ID_REQUIRED',
+    noIdAdv.error?.code)
 
   // deliver 成功 → 审批钉在当前 revision 上 → 同版的 save/export 放行
   bumpRevision({ dataDir, designId })
@@ -95,6 +140,8 @@ writeFileSync(image, PNG_1x1)
   check('F4 deliver 审批被记下（判据是服务自己写的账）', deliveryApproved(record) === true, record.delivery)
   const allowed = checkSavePath({ dataDir, clientId: 'mcp:111', toolName: 'job', args: jobCall })
   check('F4 交付通过后同一版的 job save 放行', allowed.ok === true && allowed.bypassed === false, allowed)
+  const allowedAdv = checkSavePath({ dataDir, clientId: 'mcp:111', toolName: 'advanced_api', args: invokeCall })
+  check('F4 交付通过后同一版的 advanced_api SaveAs4 放行', allowedAdv.ok === true && allowedAdv.bypassed === false, allowedAdv)
 
   // 几何再改一次：旧审批失效，save 回到被拒
   bumpRevision({ dataDir, designId })
@@ -103,6 +150,9 @@ writeFileSync(image, PNG_1x1)
     stale.ok === false && stale.error.code === 'GATE_BYPASS_REFUSED', stale.error?.code)
   check('F4 失效时的理由里写出「最近审批是上一版」', /最近一次通过的交付审查是 1/.test(stale.error.message),
     stale.error.detail)
+  const staleAdv = checkSavePath({ dataDir, clientId: 'mcp:111', toolName: 'advanced_api', args: invokeCall })
+  check('F4 改过几何后 advanced_api SaveAs4 也回到被拒', staleAdv.ok === false && staleAdv.error.code === 'GATE_BYPASS_REFUSED',
+    staleAdv.error?.code)
 
   // 逃生口：force:"manual" 放行并留痕（时间 / designId / op / clientId / 原因）
   const forced = checkSavePath({
@@ -127,146 +177,10 @@ writeFileSync(image, PNG_1x1)
   const lines2 = readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map((entry) => JSON.parse(entry))
   check('F4 没写 reason 时留痕为 (未说明)', forcedNoReason.ok === true && lines2.at(-1)?.reason === '(未说明)',
     lines2.at(-1))
+  rmSync(dataDir, { recursive: true, force: true })
 }
 
-// ── F7：熔断（连续 3 次同一门禁硬失败 → GATE_UNREACHABLE）+ force 逃生口 ──
-function makeContext({ verdict = 'passed' } = {}) {
-  const handlers = new Map()
-  const subagents = {
-    calls: [],
-    async startActivation(spec) {
-      this.calls.push(spec)
-      return {
-        childId: `c-${this.calls.length}`,
-        result: Promise.resolve({ structured: { verdict, confidence: 0.9, differences: [] }, stopReason: 'stop' }),
-        dispose: async () => {},
-      }
-    },
-  }
-  const attachments = { saveImage: async ({ name }) => `att://${name}` }
-  const ctx = {
-    logger: { warn: () => {}, info: () => {} },
-    on(event, handler) {
-      const list = handlers.get(event) ?? []
-      list.push(handler)
-      handlers.set(event, list)
-      return () => {}
-    },
-    get(service) {
-      if (service === 'subagents') return subagents
-      if (service === 'attachments') return attachments
-      return undefined
-    },
-    async fire(event, payload, fallback) {
-      const list = handlers.get(event) ?? []
-      if (event === 'tools/execute' || event === 'tools/pre-execute') {
-        for (const handler of list) return handler(payload, fallback)
-        return fallback()
-      }
-      for (const handler of list) handler(payload)
-      return undefined
-    },
-  }
-  return { ctx, subagents }
-}
-
-const execOf = (name, args = {}, sid = 's1') => ({ name, arguments: args, agent: { id: sid, session: { id: sid } }, signal: undefined })
-const okEnvelope = (extra = {}) => ({ content: [{ type: 'text', text: JSON.stringify({ status: 'ok', ...extra }) }] })
-
-function writeDesign({ dataDir, designId, revision, auditRevision }) {
-  mkdirSync(join(dataDir, 'review'), { recursive: true })
-  writeFileSync(join(dataDir, 'review', 'live.json'), JSON.stringify({
-    version: 1,
-    designs: {
-      [designId]: {
-        designId,
-        revision,
-        updatedAt: new Date().toISOString(),
-        images: [{ path: image, atRevision: revision, origin: 'capture' }],
-        relationAudit: {
-          at: new Date().toISOString(), gaps: [], rejected: 0, openEnds: 0, closed: true, relationCount: 6, revision: auditRevision,
-        },
-      },
-    },
-  }, null, 2))
-}
-
-{
-  const dataDir = mkdtempSync(join(tmpdir(), 'sw-gate-fuse-'))
-  process.env.SW_MCP_DATA = dataDir
-  const { ctx, subagents } = makeContext()
-  apply(ctx, {})
-  const sid = 'fuse-1'
-  const designId = 'bracket-06v1'
-  // 门禁不可达的典型形状：几何 revision 21，关系审计永远停在 3。
-  writeDesign({ dataDir, designId, revision: 21, auditRevision: 3 })
-  await ctx.fire('tools/execute', execOf('mcp__sw__model', { action: 'build', designId }, sid), async () => okEnvelope({ designId }))
-
-  const deny = () => ctx.fire('tools/pre-execute', execOf('mcp__sw__deliver', { designId }, sid), async () => ({ kind: 'allow' }))
-  const first = await deny()
-  const second = await deny()
-  const third = await deny()
-  check('F7 第 1 次：普通 RELATIONS_INCOMPLETE', first.kind === 'deny' && /RELATIONS_INCOMPLETE/.test(first.reason), first.kind)
-  check('F7 第 2 次：仍是 RELATIONS_INCOMPLETE', second.kind === 'deny' && /RELATIONS_INCOMPLETE/.test(second.reason))
-  console.log('\n──── 熔断的实际输出（模拟：同一 (designId, code) 连续第 3 次）────')
-  console.log(third.reason)
-  console.log('──────────────────────────────────────────────────────────────\n')
-  check('F7 第 3 次返回 GATE_UNREACHABLE', third.kind === 'deny' && /GATE_UNREACHABLE/.test(third.reason), third.kind)
-  check('F7 熔断理由带「这条门禁当前不可达」', /这条门禁当前不可达/.test(third.reason))
-  check('F7 熔断理由给出 force:"manual" 逃生口', /force:"manual"/.test(third.reason))
-  check('F7 熔断理由要求汇报说明', /汇报/.test(third.reason))
-  check('F7 熔断前没有 spawn 审查（不吃审查额度）', subagents.calls.length === 0, subagents.calls.length)
-
-  // 换一条设计：计数按 (designId, code) 隔离，新设计不继承熔断
-  writeDesign({ dataDir, designId: 'other-part', revision: 2, auditRevision: 2 })
-  const other = await ctx.fire('tools/pre-execute', execOf('mcp__sw__deliver', { designId: 'other-part' }, sid), async () => ({ kind: 'allow' }))
-  check('F7 熔断按 designId 隔离：另一条设计照常审', other.kind === 'allow', other.kind)
-
-  // 逃生口：force:"manual" 放行并留痕
-  const forced = await ctx.fire('tools/pre-execute',
-    execOf('mcp__sw__deliver', { designId, force: 'manual', reason: '门禁不可达，用户要求先交' }, sid),
-    async () => ({ kind: 'allow' }))
-  check('F7 force:"manual" 交付放行', forced.kind === 'allow', forced.kind)
-  const logPath = join(dataDir, 'review', 'bypass.jsonl')
-  const lines = readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
-  check('F7 force 交付也写进同一个 bypass.jsonl', lines.some((line) => line.source === 'review-gate' && line.designId === designId),
-    lines.map((line) => line.source))
-  check('F7 留痕带 reason', lines.at(-1)?.reason === '门禁不可达，用户要求先交', lines.at(-1))
-
-  // 门禁恢复：修好之后计数清掉，正常交付能过（不是永久拉黑）
-  writeDesign({ dataDir, designId, revision: 21, auditRevision: 21 })
-  await ctx.fire('tools/execute', execOf('mcp__sw__model', { action: 'build', designId }, sid), async () => okEnvelope({ designId }))
-  const recovered = await ctx.fire('tools/pre-execute', execOf('mcp__sw__deliver', { designId }, sid), async () => ({ kind: 'allow' }))
-  check('F7 门禁修好后正常交付恢复（熔断不是永久拉黑）', recovered.kind === 'allow', recovered.kind)
-  check('F7 恢复交付时确实送审', subagents.calls.length >= 2, subagents.calls.length)
-}
-
-// ── F7：verify 门禁也会熔断（不是只对关系审计生效）────────────────────
-{
-  const dataDir = mkdtempSync(join(tmpdir(), 'sw-gate-fuse-verify-'))
-  process.env.SW_MCP_DATA = dataDir
-  const { ctx } = makeContext()
-  apply(ctx, {})
-  const sid = 'fuse-verify'
-  const designId = 'p-verify'
-  writeDesign({ dataDir, designId, revision: 1, auditRevision: 1 })
-  await ctx.fire('tools/execute', execOf('mcp__sw__model', { action: 'build', designId }, sid), async () => okEnvelope({ designId }))
-  // 服务侧记下一条「本轮 verify failed」
-  await ctx.fire('tools/execute', execOf('mcp__sw__inspect', { action: 'verify' }, sid), async () => okEnvelope({
-    designId,
-    status: 'failed',
-    changes: { checks: [{ name: '孔位', status: 'fail' }] },
-  }))
-  const run = () => ctx.fire('tools/pre-execute', execOf('mcp__sw__deliver', { designId }, sid), async () => ({ kind: 'allow' }))
-  await run()
-  await run()
-  const third = await run()
-  check('F7 verify 门禁同样在第 3 次熔断',
-    /GATE_UNREACHABLE/.test(String(third.reason ?? '')) && /VERIFY_FAILED/.test(String(third.reason ?? '')),
-    String(third.reason ?? '').slice(0, 160))
-}
-
-// ── F4（接线）：真 MCP 会话里 job/model/task 的存盘调用在进 handler 之前就被拒 ──
+// ── F4（接线）：真 MCP 会话里 job/model/task/advanced_api 的存盘调用在进 handler 之前就被拒 ──
 // 被拒发生在碰 broker / 桥接器之前，所以这条用例不需要 SOLIDWORKS，也不会拉起任何进程。
 {
   const dataDir = mkdtempSync(join(tmpdir(), 'sw-gate-wire-'))
@@ -280,6 +194,17 @@ function writeDesign({ dataDir, designId, revision, auditRevision }) {
   })
   try {
     await session.start()
+    const listed0 = await session.call('tools/list', {})
+    const initial = (listed0.tools ?? []).map((tool) => tool.name)
+    check('前置：默认工具面没有 job/task/advanced_api（按需组）',
+      !initial.includes('job') && !initial.includes('task') && !initial.includes('advanced_api'), initial)
+
+    // job / task 是整工具按需；advanced_api 是 model 的按需分组。
+    for (const capability of ['job', 'task', 'advanced_api']) {
+      const act = await session.tool('catalog', { action: 'activate', capability })
+      check(`前置：激活按需组 ${capability}`, act.status === 'ok', act.summary?.slice(0, 60))
+    }
+
     const jobSave = await session.tool('job', { action: 'submit', op: 'save', args: { designId: 'x', path: 'C:\\x\\a.sldprt' } })
     check('F4 真会话：job submit op=save 被 GATE_BYPASS_REFUSED 拒',
       jobSave.status === 'failed' && jobSave.extra?.error?.code === 'GATE_BYPASS_REFUSED',
@@ -287,9 +212,15 @@ function writeDesign({ dataDir, designId, revision, auditRevision }) {
     check('F4 真会话：拒绝理由告诉它先 capture + deliver',
       /先 capture/.test(jobSave.summary ?? '') && /deliver/.test(jobSave.summary ?? ''), jobSave.summary)
 
-    const invoke = await session.tool('model', { action: 'invoke', designId: 'x', target: 'doc', member: 'SaveAs4' })
-    check('F4 真会话：model invoke SaveAs4 被拒（extension.SaveAs 同码）',
+    const invoke = await session.tool('advanced_api', { action: 'invoke', designId: 'x', target: 'doc', member: 'SaveAs4' })
+    check('F4 真会话：advanced_api invoke SaveAs4 被拒',
       invoke.extra?.error?.code === 'GATE_BYPASS_REFUSED', invoke.extra?.error?.code ?? invoke.summary)
+
+    const objectCall = await session.tool('advanced_api', {
+      action: 'object', objectAction: 'call', designId: 'x', target: 'doc', member: 'SaveAs4',
+    })
+    check('F4 真会话：advanced_api object call SaveAs4 被拒',
+      objectCall.extra?.error?.code === 'GATE_BYPASS_REFUSED', objectCall.extra?.error?.code ?? objectCall.summary)
 
     const task = await session.tool('task', {
       action: 'run',
@@ -298,25 +229,40 @@ function writeDesign({ dataDir, designId, revision, auditRevision }) {
     check('F4 真会话：task 里的 export 被拒',
       task.extra?.error?.code === 'GATE_BYPASS_REFUSED', task.extra?.error?.code ?? task.summary)
 
+    // C2：advanced_api.batch 先过参数校验，再看保存门；非法 ops 回 BAD_ARGUMENT
+    const badBatch = await session.tool('advanced_api', { action: 'batch', designId: 'x', ops: [{ op: 'invoke', args: { target: 'doc' } }] })
+    check('C2 真会话：advanced_api.batch 缺 member 的参数错误回 BAD_ARGUMENT（不再跳过校验）',
+      badBatch.status === 'failed' && badBatch.extra?.error?.code === 'BAD_ARGUMENT', badBatch.extra?.error?.code ?? badBatch.summary)
+
+    const batch = await session.tool('advanced_api', { action: 'batch', designId: 'x', ops: [{ op: 'export', args: { designId: 'x' } }] })
+    check('C2 真会话：advanced_api.batch export 被 GATE_BYPASS_REFUSED 拒',
+      batch.extra?.error?.code === 'GATE_BYPASS_REFUSED', batch.extra?.error?.code ?? batch.summary)
+    check('C2 真会话：batch 被拒时 op 记的是 advanced_api.batch 而不是 model.batch',
+      String(batch.summary ?? '').includes('advanced_api.batch'), batch.summary?.slice(0, 120))
+
     const noId = await session.tool('job', { action: 'submit', op: 'export', args: {} })
     check('F4 真会话：绕门调用缺 designId → DESIGN_ID_REQUIRED',
       noId.extra?.error?.code === 'DESIGN_ID_REQUIRED', noId.extra?.error?.code ?? noId.summary)
 
-    // 工具描述里必须写明「save/export 需要先过交付审查」—— 否则模型只会撞墙。
+    // 工具描述必须写明 save/export 受交付门约束 —— 否则模型只会撞墙。
     const listed = await session.call('tools/list', {})
     const jobTool = (listed.tools ?? []).find((tool) => tool.name === 'job')
-    const modelTool = (listed.tools ?? []).find((tool) => tool.name === 'model')
+    const advancedTool = (listed.tools ?? []).find((tool) => tool.name === 'advanced_api')
     const deliverTool = (listed.tools ?? []).find((tool) => tool.name === 'deliver')
-    check('F4 job 工具描述写明 save/export 是绕门并给出逃生口',
-      /绕门/.test(jobTool?.description ?? '') && /force:"manual"/.test(jobTool?.description ?? ''),
-      (jobTool?.description ?? '').slice(0, 80))
-    check('F4 model 工具描述写明 SaveAs* 会被拒',
-      /SaveAs/.test(modelTool?.description ?? '') && /GATE_BYPASS_REFUSED|绕门/.test(modelTool?.description ?? '')),
-    check('F4 deliver 工具描述写明只有它能写文件',
-      /只有 deliver 能写文件/.test(deliverTool?.description ?? ''))
+    check('F4 job 工具描述写明 save/export 绕门并给出逃生口',
+      /GATE_BYPASS_REFUSED/.test(jobTool?.description ?? '') && /force:"manual"/.test(jobTool?.description ?? ''),
+      (jobTool?.description ?? '').slice(0, 160))
+    check('F4 advanced_api 工具描述写明 SaveAs*/save/export 会被拒',
+      /SaveAs/.test(advancedTool?.description ?? '') && /GATE_BYPASS_REFUSED/.test(advancedTool?.description ?? ''),
+      (advancedTool?.description ?? '').slice(-160))
+    check('F4 deliver 工具描述写明只有它能写文件 / 需要 designId 与当前图',
+      /只有 deliver|只能走 deliver/.test(deliverTool?.description ?? '') && /designId/.test(deliverTool?.description ?? '')
+        && /图/.test(deliverTool?.description ?? ''),
+      (deliverTool?.description ?? '').slice(0, 160))
   } finally {
     session.close()
   }
+  rmSync(dataDir, { recursive: true, force: true })
 }
 
 console.log(`\n${passed} passed, ${failures.length} failed`)

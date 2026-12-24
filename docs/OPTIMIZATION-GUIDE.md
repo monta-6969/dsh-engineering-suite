@@ -45,7 +45,7 @@ npm run test:shared
 | **P0** | SW 装配稳定性 | 单进程连续插入大量零件/子装配时 SOLIDWORKS 偶发 `ntdll.dll 0xc0000374` 堆损坏 | 在 `src/modules/sw/server/server.mjs` 的 `assemble` 增加分批插入（如每批 <= 5 件自动存盘）+ `RPC_S_CALL_FAILED` 自动重连恢复 |
 | **P1** | SW 预览客户端体积 | `src/modules/sw/preview/client.js` 内联了 90k 行 `three.cjs`，导致统一 `src/client.js` 约 3.5 MB | 改为浏览器侧按需懒加载 `/sw3d/three.js`（Host 侧已有该路由），可将 `src/client.js` 首屏体积缩减 80%+ |
 | **P1** | FreeCAD 多板合板 | 当前已支持多子代理按 `board:<name>` + `create:true` 并行画模块草稿，但总装合板仍需人工或脚本拼装 | 新增 `draft_combine` 工具：按基准偏移把多个子板无损合入总装板并统一导出总装 `spec.json` |
-| **P2** | `sw/preview/index.js` 接入共享栅栏 | `composite` 与 `freecad` Host 路由已切换至 `src/shared/http-guard.js`，`sw/preview/index.js` 因带 `extToken` 旁路仍保留自带栅栏 | 将 `sw/preview/index.js` 的基础回环校验下沉复用 `http-guard.js`，仅保留 `extToken` 扩展逻辑 |
+| **P2** | `sw/preview/index.js` 接入共享栅栏（已完成） | `sw/preview` 与 `freecad` 的浏览器准入都调用 `src/shared/http-guard.js` 的 `checkLoopbackAccess()`（宿主 `connection.admit()` 优先；无宿主栅栏时才退回环回 + 同源兜底）；`extToken` 旁路仍只在 sw preview | 保持单一栅栏实现；新增 `/sw3d/*` 路由继续复用该 helper 并补 `ROUTE_SCOPES`（会写盘的路由必须是 `write`） |
 | **P2** | 会话目录漂移防护 | 复用旧 DSH 会话切换为 `composite` 时会沿用旧 `cwd`（如旧项目路径与标题） | 在 `composite` `turn/start` 对比 `boundSpec` 与当前 `cwd`，若明显不匹配则在 `composite:anchor` 给出醒目路径提醒 |
 
 ## 3. 排障速查表

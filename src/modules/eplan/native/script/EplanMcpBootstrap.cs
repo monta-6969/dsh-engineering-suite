@@ -17,10 +17,13 @@
 // 2. [DeclareAction] 方法必须是**无参 void**。带 ActionCallingContext 参数虽然
 //    能注册、能执行，但 ExecuteAction 会返回 false，而且 context.GetContextParameter()
 //    返回 null（Remoting 的上下文传不进来）。
-// 3. 因此请求/响应不能走 CallingContext，改用文件交换：
-//       请求  C:\Users\Public\EPLAN\Data\eplan-mcp\ipc\request.json
-//       响应  C:\Users\Public\EPLAN\Data\eplan-mcp\ipc\reply-<id>.json
+// 3. 因此请求/响应不能走 CallingContext，改用文件交换（S-1 加固后）：
+//       请求  %LOCALAPPDATA%\eplan-mcp\ipc\request-<32位随机hex>.json
+//       响应  %LOCALAPPDATA%\eplan-mcp\ipc\reply-<32位随机hex>.json
 //    脚本读走请求后立刻删除，处理完再写响应，客户端轮询响应文件。
+//    目录只属于当前用户（不再是 Public 共享目录）；requestId 必须匹配
+//    ^[0-9a-f]{32}$，响应路径由已校验的文件名 token 拼出，正文里的 id 也必须
+//    等于文件名 token（防止 ..\ 路径穿越与抢答）。桥接器 native/bridge 同步实现同一套协议。
 //
 // ── 热重载 ──────────────────────────────────────────────────────
 // EPLAN 进程一旦 Assembly.LoadFrom 了某个 DLL，那个文件就被锁住，改代码后
@@ -33,8 +36,25 @@ public class EplanMcpBootstrap
     // 宿主 DLL 目录。prepare-install.ps1 会自动改写这一行。
     private const string HostDir = @"__HOST_DLL_DIR__";
 
-    private const string IpcDir = @"C:\Users\Public\EPLAN\Data\eplan-mcp\ipc";
-    private const string RequestPath = IpcDir + @"\request.json";
+    private const string RequestPrefix = "request-";
+    private const string ReplyPrefix = "reply-";
+
+    /// <summary>当前用户的 eplan-mcp 状态目录：%LOCALAPPDATA%\eplan-mcp（与桥接器同一套推导）。</summary>
+    private static string StateDir
+    {
+        get
+        {
+            string root = System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrEmpty(root)) root = System.Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            if (string.IsNullOrEmpty(root)) root = System.IO.Path.GetTempPath();
+            return System.IO.Path.Combine(root, "eplan-mcp");
+        }
+    }
+
+    private static string IpcDir
+    {
+        get { return System.IO.Path.Combine(StateDir, "ipc"); }
+    }
 
     private static object _entry;
     private static string _loadedPath;
@@ -49,25 +69,65 @@ public class EplanMcpBootstrap
     public void Run()
     {
         string requestText;
-        string requestId = null;
+        string requestId;
 
         try
         {
-            if (!System.IO.Directory.Exists(IpcDir))
+            string ipcDir = IpcDir;
+            if (!System.IO.Directory.Exists(ipcDir))
             {
-                Log("IPC 目录不存在，动作被调用但无请求: " + IpcDir);
+                Log("IPC 目录不存在，动作被调用但无请求: " + ipcDir);
                 return;
             }
-            if (!System.IO.File.Exists(RequestPath))
+
+            // S-1：只认 request-<32位小写hex>.json 这个名字。旧的固定 request.json、
+            // 带 ..\ 或其它非法字符的文件名一律忽略。残留多个时取最新写的一个
+            // （桥接器持有 IPC 互斥量，同一时刻只有一个有效请求）。
+            string bestPath = null;
+            string bestToken = null;
+            System.DateTime bestTime = System.DateTime.MinValue;
+            string[] files = System.IO.Directory.GetFiles(ipcDir, RequestPrefix + "*.json");
+            foreach (string candidate in files)
             {
-                Log("没有待处理的请求文件，动作被调用但无内容。");
+                string name = System.IO.Path.GetFileName(candidate);
+                string token = TokenFromRequestFileName(name);
+                if (token == null)
+                {
+                    Log("忽略名字不合法的请求文件（requestId 必须是 32 位小写十六进制）: " + name);
+                    continue;
+                }
+                System.DateTime time;
+                try { time = System.IO.File.GetLastWriteTimeUtc(candidate); }
+                catch { continue; }
+                if (bestPath == null || time > bestTime)
+                {
+                    bestPath = candidate;
+                    bestToken = token;
+                    bestTime = time;
+                }
+            }
+            if (bestPath == null)
+            {
+                Log("没有待处理的请求文件（" + ipcDir + "）。");
                 return;
             }
 
             // 先读再删：删掉才能让"处理中"和"新请求"区分开，
             // 也避免同一个请求被处理两次。
-            requestText = System.IO.File.ReadAllText(RequestPath, System.Text.Encoding.UTF8);
-            System.IO.File.Delete(RequestPath);
+            requestText = System.IO.File.ReadAllText(bestPath, System.Text.Encoding.UTF8);
+            System.IO.File.Delete(bestPath);
+            requestId = bestToken;
+
+            // 请求文件第一行是桥接器写的 requestId，必须和文件名 token 完全一致；
+            // 不一致（或没有换行）就放弃处理。响应路径只用「已校验过的文件名 token」拼，
+            // 绝不拿请求正文里可能被篡改的字符串拼路径 —— 没有 ..\ / 绝对路径穿越面。
+            int firstNewline = requestText.IndexOf('\n');
+            string lineToken = firstNewline > 0 ? requestText.Substring(0, firstNewline).Trim() : null;
+            if (firstNewline <= 0 || !string.Equals(lineToken, requestId, System.StringComparison.Ordinal))
+            {
+                Log("请求第一行的 requestId 与文件名不一致（或缺少换行），放弃处理: " + requestId);
+                return;
+            }
         }
         catch (System.Exception ex)
         {
@@ -75,33 +135,16 @@ public class EplanMcpBootstrap
             return;
         }
 
-        // 从请求里抠出 id，用来命名响应文件。手写解析，避免依赖 JSON 库。
-        try
-        {
-            int idStart = requestText.IndexOf("\"id\"", System.StringComparison.Ordinal);
-            if (idStart >= 0)
-            {
-                int colon = requestText.IndexOf(':', idStart);
-                int quote1 = requestText.IndexOf('"', colon + 1);
-                int quote2 = requestText.IndexOf('"', quote1 + 1);
-                if (quote1 > 0 && quote2 > quote1)
-                    requestId = requestText.Substring(quote1 + 1, quote2 - quote1 - 1);
-            }
-        }
-        catch { }
+        // 第一行是已校验的 requestId，后面的才是给宿主的 JSON（Entry.Run 只认 JSON）。
+        int payloadStart = requestText.IndexOf('\n') + 1;
+        string payloadText = requestText.Substring(payloadStart);
 
-        if (string.IsNullOrEmpty(requestId))
-        {
-            Log("请求里没有 id，放弃处理。");
-            return;
-        }
-
-        string replyPath = System.IO.Path.Combine(IpcDir, "reply-" + requestId + ".json");
+        string replyPath = System.IO.Path.Combine(IpcDir, ReplyPrefix + requestId + ".json");
         string replyText;
 
         try
         {
-            replyText = InvokeHost(requestText);
+            replyText = InvokeHost(payloadText);
         }
         catch (System.Exception ex)
         {
@@ -110,11 +153,14 @@ public class EplanMcpBootstrap
                 ex.ToString());
         }
 
+        // 回包带上 requestId：桥接器校验 id 与本次请求一致才采信（防抢答/错配）。
+        string wrapped = "{\"id\":\"" + requestId + "\",\"reply\":" + replyText + "}";
+
         // 先写临时文件再改名，避免客户端读到写了一半的 JSON。
         string tempPath = replyPath + ".tmp";
         try
         {
-            System.IO.File.WriteAllText(tempPath, replyText, System.Text.Encoding.UTF8);
+            System.IO.File.WriteAllText(tempPath, wrapped, System.Text.Encoding.UTF8);
             if (System.IO.File.Exists(replyPath)) System.IO.File.Delete(replyPath);
             System.IO.File.Move(tempPath, replyPath);
         }
@@ -122,6 +168,33 @@ public class EplanMcpBootstrap
         {
             Log("写响应失败: " + ex.GetType().Name + ": " + ex.Message + " → " + replyPath);
         }
+    }
+
+    /// <summary>
+    /// 文件名必须是 request-<32 位小写十六进制>.json；否则返回 null。
+    /// 任何带目录分隔符 / .. / 大写 / 其它字符的名字都在这里被拒。
+    /// </summary>
+    private static string TokenFromRequestFileName(string fileName)
+    {
+        try { fileName = System.IO.Path.GetFileName(fileName); } catch { return null; }
+        if (fileName == null) return null;
+        if (!fileName.StartsWith(RequestPrefix, System.StringComparison.Ordinal)) return null;
+        if (!fileName.EndsWith(".json", System.StringComparison.Ordinal)) return null;
+        string token = fileName.Substring(RequestPrefix.Length, fileName.Length - RequestPrefix.Length - 5);
+        return IsSafeRequestId(token) ? token : null;
+    }
+
+    private static bool IsSafeRequestId(string token)
+    {
+        if (token == null || token.Length != 32) return false;
+        for (int i = 0; i < token.Length; i++)
+        {
+            char c = token[i];
+            bool digit = c >= '0' && c <= '9';
+            bool hex = c >= 'a' && c <= 'f';
+            if (!digit && !hex) return false;
+        }
+        return true;
     }
 
     /// <summary>加载最新的宿主 DLL 并调用 Entry.Run(payload)。</summary>
@@ -205,14 +278,14 @@ public class EplanMcpBootstrap
         return sb.ToString();
     }
 
-    /// <summary>日志写到 Public 下的固定文件。EPLAN 的 Remoting 通道不能往 console 写。</summary>
+    /// <summary>日志写到当前用户的 %LOCALAPPDATA%\eplan-mcp\bootstrap.log。EPLAN 的 Remoting 通道不能往 console 写。</summary>
     private static void Log(string message)
     {
         try
         {
-            string dir = @"C:\Users\Public\EPLAN\Data\eplan-mcp";
+            string dir = StateDir;
             if (!System.IO.Directory.Exists(dir)) System.IO.Directory.CreateDirectory(dir);
-            System.IO.File.AppendAllText(dir + @"\bootstrap.log",
+            System.IO.File.AppendAllText(System.IO.Path.Combine(dir, "bootstrap.log"),
                 System.DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + message + "\r\n",
                 System.Text.Encoding.UTF8);
         }

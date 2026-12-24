@@ -1,26 +1,38 @@
 // 会话级文档清扫的离线回归（broker + 假 worker，不需要 SOLIDWORKS）。
 //
-// 契约（server.mjs）：一个 MCP 进程只服务一个会话，会话里换 designId 建的旧文档
-// 在下次 build/create 之前由 sweepOtherDesigns 收掉；存过盘的文档永不回收；某条
-// 清扫失败只记错误码、不阻断本次构建；并发构建不能把对方当旧账收掉。
+// 契约（server.mjs，2.0.0）：
+//   · 一个 MCP 进程只服务一个会话；同一个 designId 再 build 时旧文档由按 id 的
+//     cleanup 收掉（closedUnsaved）。
+//   · D3 红线：**别的 designId 名下还开着的文档**是这个会话里另一个活的件，不是旧账；
+//     换 designId build 不会去关它（1.x 契约「换 id 就 sweep 掉旧文档」已作废）。
+//   · sessionDocs 里记着、但窗口已经不在的条目（用户关了、deliver 后关掉等）才会被
+//     sweepOtherDesigns 尝试 cleanup/按标题 close 收掉；失败只记错误码、不阻断本次构建，
+//     并退避重试。
+//   · 存过盘的文档永不回收；workspace_ops cleanup 按 result.closed 销账；无 designId
+//     的 cleanup 不关 origin 不明 / 别的 sessionId 的条目；不越界读数据目录外文件。
 //
-// 25 条断言：1-5、11、19 在 s1，6 在 s2（开关关掉），7 在 s3（存盘保护），8 在 s4
-// （清扫失败不阻断 + 失败退避），9 在 s5（同 designId 并发 / in-flight 计数），
-// 10 在 s6（workspace cleanup 按 result.closed 销账；create 建档已登记，cleanup 收得掉），
+// 25 条断言：1-5、11、19 在 s1，6 在 s2（开关关掉），7 在 s3（存盘保护 / deliver 落盘），
+// 8 在 s4（清扫失败不阻断 + 失败退避；先经 job 在 worker 侧关掉旧文档，账本仍记着它），
+// 9 在 s5（同 designId 并发 + D3），10 在 s6（workspace cleanup 按 result.closed 销账），
 // 13 在 s7（SW_MCP_SESSION_SWEEP_LIMIT 上限丢最旧），14 在 s8（SW_MCP_SESSION_SWEEP_TTL_MS
-// 过期移出），15-18 在 s9（create 建档进 registry / cleanup 能回收 / 用户路径文档不被碰 /
-// 三个建档入口都走 RegisterCreated），12 是收尾。
-// 第二轮加固（无 designId 的 cleanup 只清「自己建的」）追加 s10-s13，分别在
-// s10（origin:"unknown" 的条目不被关）、s11（origin:"create" 的本会话条目被关）、
-// s12（别的 sessionId 的 build 条目不被关）、s13（返回体里的 skippedUnknown 数值正确）。
-// 第三轮加固追加：19 在 s1（生产 build/create 请求体带本会话 sessionId，与 cleanup 同源）、
-// 20 在 s14（workspace action="read" 只读数据目录：目录内可读、.. 穿越与越界绝对路径被拒）、
-// 21 在 s14（inspect action="verify" 的结果写进 review/live.json 的 record.verify）。
-// 每条的观察值都打在日志里，失败时能直接看出哪一项不对。
+// 过期移出），15-18 在 s9（create 以真实 designId 进 registry / cleanup 能回收 /
+// 用户路径文档不被碰 / 三个建档入口都走 RegisterCreated），12 是收尾。
+// s10（origin:"unknown" 不被关）、s11（origin:"create" 本会话条目被关）、
+// s12（别的 sessionId 的 build 条目不被关）、s13（skippedUnknown 数值正确）。
+// s14：20（workspace read 只读数据目录）、21（qa action="verify" 结果进 live.json）。
+//
+// 2026-12-18 更新（S2 判定）：旧测试有 11+ 项失败，经逐条核对是 **1.x 契约 / fake
+// worker 缺协议面**，不是产品回归：
+//   · 02-05、08、09、13 依赖「换 designId 就关掉旧文档」的旧 sweep 契约（现为 D3 不关）；
+//   · 19 / s12 把会话 id 写成 mcp:<pid>（2.0 已是稳定 UUID / env SW_MCP_SESSION_ID）；
+//   · s3 deliver 失败是 fake 的 save 不落盘、不把标题改成落盘名、open 不回 opened:true；
+//   · s10/s12 的 seed 失败是 job 已属按需整工具（未 catalog.activate capability=job）；
+//   · 21 是 C1：verify 已从 inspect 迁到 qa（产品已修）。
+// 本文件已按 2.0 语义更新，并修复 fake worker 的 save/open/inspect/list(close) 行为。
 //
 // 假的 SolidWorks 由本文件写进临时目录：一行 {id,op,...args} 进、一行 {id,ok,...} 出，
 // 文档状态写 state.json、操作流水追加到 ops.jsonl。不探 ROT、不启动 SOLIDWORKS。
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -52,7 +64,8 @@ function check(id, name, conditions, detail) {
 function fakeWorkerSource(opsPath, statePath) {
   return `
 // 由 test/doc-sweep.mjs 生成：假 SolidWorks worker。
-import { appendFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 const OPS = ${JSON.stringify(opsPath)}
 const STATE = ${JSON.stringify(statePath)}
 const NL = String.fromCharCode(10)
@@ -108,10 +121,12 @@ function handle(op, args) {
     case 'list':
       return { result: { documents: documents.map((doc) => ({ title: doc.title, path: doc.path, designId: doc.designId })) } }
     case 'inspect':
-      // verify 前置要回读一次 geometry（之后 expect 为空就不跑 runCheck）：给一份固定几何。
+      // verify 前置要回读一次 geometry（之后 expect 为空就不跑 runCheck）；deliver 的
+      // 关闭重开回读还要 geometry.bodies（>0 才是实体）。给一份固定几何。
       return {
         result: {
-          geometry: { massProperties: { volume: 1000 }, boundingBox: { size: [10, 10, 10] }, holes: [] },
+          geometry: { massProperties: { volume: 1000 }, boundingBox: { size: [10, 10, 10] }, holes: [], bodies: 1, faces: 6 },
+          featureTree: [],
         },
       }
     case 'build': {
@@ -159,7 +174,9 @@ function handle(op, args) {
         origin,
         sessionId: args.sessionId ?? null,
       })
-      return { result: { activeTitle: title, path } }
+      // deliver 的关闭重开回读要求 open 回包带 opened:true/title/document；旧 fake 只回
+      // activeTitle/path，deliver 就一直 MISSING_READBACK（是 fake 缺字段，不是产品回归）。
+      return { result: { opened: true, title, activeTitle: title, path, document: { title, path } } }
     }
     case 'cleanup': {
       // 让清扫失败，用来看「失败不阻断本次构建」和「失败退避」。BOOM 开头的 id 都失败：
@@ -200,7 +217,15 @@ function handle(op, args) {
       const doc = documents.find((item) => item.designId === args.designId)
       if (!doc) return { result: { saved: false, errors: 1 } }
       doc.path = args.path ?? doc.title + '.SLDPRT'
+      // 真 SOLIDWORKS 的 SaveAs 会把文档标题改成落盘文件名（A.sldprt）；deliver 的
+      // closeTargetFacts 按「标题 == 目标文件名」找它，旧 fake 不改标题 → 找不到可关的
+      // 文档 → 重开回读被跳过（fake 缺行为，不是产品回归）。
+      doc.title = String(doc.path).split(/[\\\\/]/).filter(Boolean).pop() ?? doc.title
       doc.dirty = false
+      // 真桥接器 / 真 SOLIDWORKS 会把文件写到磁盘。旧 fake 只改内存里的 path、不落盘，
+      // deliver 的 fileCheck(exists/bytes) 必然不过（是 fake 缺写盘，不是产品回归）。
+      mkdirSync(dirname(doc.path), { recursive: true })
+      writeFileSync(doc.path, Buffer.alloc(2048))
       return { result: { saved: true, path: doc.path, bytes: 2048 } }
     }
     case 'export':
@@ -264,8 +289,12 @@ async function openSweepSession(name, { sweep = true, env: extraEnv = {} } = {})
   delete env.SW_MCP_BROKER_ENSURE
   delete env.SW_MCP_SESSION_ID
   delete env.SW_MCP_BROKER_INSTANCE
+  // 2.0.0 的会话 id 默认是落盘的 UUID（client-id.cfg），不再是 mcp:<pid>。测试需要
+  // 精确核对「build/create/cleanup 带的是本会话同一个 id」，所以显式钉一个已知值。
+  const sessionId = `mcp:doc-sweep-${name}-${process.pid}`
+  env.SW_MCP_SESSION_ID = sessionId
   const session = openSession({ env })
-  const ctx = { name, dir, pipe, opsPath, statePath, session, closed: false }
+  const ctx = { name, dir, pipe, opsPath, statePath, session, sessionId, closed: false }
   sessions.push(ctx)
   await session.start()
   return ctx
@@ -343,6 +372,14 @@ function createRun(ctx, designId) {
  * 因此这类前置条件只能从作业通道塞进 worker。
  */
 async function seedViaJob(ctx, op, args, operationId) {
+  // job 是整工具按需（ON_DEMAND_WHOLE）：2.0.0 默认工具面里没有它，必须先
+  // catalog.activate capability=job，否则 tools/call 直接「Tool job not found」（旧测试
+  // 因此 seed 全空、s10/s12 假失败）。
+  if (ctx.jobActivated !== true) {
+    const activated = await ctx.session.tool('catalog', { action: 'activate', capability: 'job' })
+    if (activated?.status !== 'ok') throw new Error(`seedViaJob: 激活 job 失败：${JSON.stringify(activated).slice(0, 300)}`)
+    ctx.jobActivated = true
+  }
   const submitted = await ctx.session.tool('job', { action: 'submit', op, args, operationId })
   const jobId = submitted?.changes?.job?.jobId
   let job = submitted?.changes?.job
@@ -407,33 +444,37 @@ await scenario('s1', {}, async (ctx) => {
   }, { buildIndex: buildAIndex, cleanupsBeforeA, swept: sweptOf(buildA), summary: buildA.summary })
   const aTitle = buildA.changes?.document?.title
 
-  // 2. build B（换 id）→ A 的旧文档被清扫，假 worker 里只剩 1 个
+  // 2. build B（换 id）→ 2.0.0 的 D3 红线：别的 designId 名下**还开着**的文档是
+  //    这个会话里另一个活的件，不是旧账。A 必须留下，只做 B 自己的前置 cleanup。
   const buildB = requireOk(await buildRun(ctx, 'B'), 'build B')
   const buildBIndex = opIndex(ctx, (entry) => entry.op === 'build' && entry.args.designId === 'B')
   const betweenAB = readOps(ctx).slice(buildAIndex + 1, buildBIndex)
   const sweptB = sweptOf(buildB)
   const docsAfterB = readDocs(ctx)
-  check('02', '换 designId 建 B 时收掉 A 的旧文档，worker 里只剩 1 个', {
-    cleanupABeforeBuildB: betweenAB.some((entry) => entry.op === 'cleanup' && entry.args.designId === 'A'),
-    sweptHasA: sweptB.some((entry) => entry.designId === 'A'),
-    sweptClosedATitle: sweptB.some((entry) => entry.designId === 'A' && (entry.closed ?? []).includes(aTitle)),
-    oneDocLeft: docsAfterB.length === 1,
-    onlyBDocLeft: docsAfterB[0]?.designId === 'B',
+  check('02', '换 designId 建 B 时不清 A 的活文档（D3）：A、B 都在，sweptPreviousDesigns 为空', {
+    noCleanupABeforeBuildB: !betweenAB.some((entry) => entry.op === 'cleanup' && entry.args.designId === 'A'),
+    sweptBEmpty: sweptB.length === 0,
+    twoDocsOpen: docsAfterB.length === 2,
+    bothDesignIds: docsAfterB.some((doc) => doc.designId === 'A') && docsAfterB.some((doc) => doc.designId === 'B'),
+    aStillOpen: docsAfterB.some((doc) => doc.title === aTitle),
   }, { aTitle, betweenAB, sweptB, docs: docsBrief(ctx) })
-  const bTitle = docsAfterB[0]?.title
+  const bTitle = docsAfterB.find((doc) => doc.designId === 'B')?.title
 
-  // 3. 再 build A → 关掉 B 的文档，来回换 id 不再积累
+  // 3. 再 build A → B 仍开着（不关）；A 自己的旧文档被按本 designId 的 cleanup 换掉。
   const buildA2 = requireOk(await buildRun(ctx, 'A'), 'build A（第二次）')
   const sweptA2 = sweptOf(buildA2)
   const docsAfterA2 = readDocs(ctx)
-  check('03', '再建 A 时收掉 B 的文档，来回换 id 只保留 1 个', {
-    sweptHasB: sweptA2.some((entry) => entry.designId === 'B'),
-    sweptClosedBTitle: sweptA2.some((entry) => entry.designId === 'B' && (entry.closed ?? []).includes(bTitle)),
-    oneDocLeft: docsAfterA2.length === 1,
-    onlyADocLeft: docsAfterA2[0]?.designId === 'A',
-  }, { bTitle, sweptA2, docs: docsBrief(ctx) })
+  check('03', '再建 A：B 仍活（不清），A 同 id 的旧文档被换新（closedUnsaved 非空）', {
+    sweptA2Empty: sweptA2.length === 0,
+    bStillOpen: docsAfterA2.some((doc) => doc.title === bTitle),
+    twoDocsOpen: docsAfterA2.length === 2,
+    oneADoc: docsAfterA2.filter((doc) => doc.designId === 'A').length === 1,
+    oldAReplaced: !docsAfterA2.some((doc) => doc.title === aTitle),
+    aClosedUnsaved: (buildA2.changes?.closedUnsaved ?? []).includes(aTitle),
+  }, { aTitle, bTitle, sweptA2, docs: docsBrief(ctx) })
 
-  // 4. create C 建的孤儿文档（不带 designId）由 build D 按标题 close 兜住
+  // 4. create C（已按 designId=C 进 registry，不再是注册外的孤儿）→ build D 不关 C：
+  //    C 是本会话里另一个活着的设计；D 建起来后 A、B、C、D 都在。
   const createdC = requireOk(await createRun(ctx, 'C'), 'create C')
   const cTitle = createdC.changes?.document?.title
   const newDocumentIndex = opIndex(ctx, (entry) => entry.op === 'newDocument')
@@ -442,35 +483,39 @@ await scenario('s1', {}, async (ctx) => {
   const betweenCD = readOps(ctx).slice(newDocumentIndex + 1, buildDIndex)
   const closeC = betweenCD.filter((entry) => entry.op === 'close' && entry.args.title === cTitle)
   const sweptD = sweptOf(buildD)
-  check('04', 'create 的孤儿文档被 build D 按标题 close{allowDirty:true} 收掉', {
-    closeCalled: closeC.length === 1,
-    allowDirty: closeC.some((entry) => entry.args.allowDirty === true),
-    workerFoundIt: closeC.some((entry) => entry.result?.found === true),
-    sweptHasC: sweptD.some((entry) => entry.designId === 'C'),
-    sweptClosedCTitle: sweptD.some((entry) => entry.designId === 'C' && (entry.closed ?? []).includes(cTitle)),
-    oneDocLeft: readDocs(ctx).length === 1,
+  check('04', 'create C 以真实 designId 登记（created:<标题> 兜底已不触发）；build D 不关仍活着的 C', {
+    closeNotCalled: closeC.length === 0,
+    sweptDEmpty: sweptD.length === 0,
+    cHasRealDesignId: readDocs(ctx).some((doc) => doc.title === cTitle && doc.designId === 'C'),
+    cStillOpen: readDocs(ctx).some((doc) => doc.title === cTitle),
+    fourDocsOpen: readDocs(ctx).length === 4,
   }, { cTitle, closeC, sweptD, docs: docsBrief(ctx) })
 
-  // 5. 同 designId 连 build 两次：旧语义 closedUnsaved 仍然生效
+  // 5. 同 designId 连 build 两次：旧文档被自己的 cleanup{designId} 收掉（closedUnsaved），
+  //    别的 designId（A/B/C/D）不受影响；最终文档数 = 4 + 1。
   const same1 = requireOk(await buildRun(ctx, 'same'), 'build same（第一次）')
   const same2 = requireOk(await buildRun(ctx, 'same'), 'build same（第二次）')
   const closedUnsaved = same2.changes?.closedUnsaved ?? []
-  check('05', '同 designId 再 build：closedUnsaved 非空，最终只剩 1 个文档', {
+  const same1Title = same1.changes?.document?.title
+  check('05', '同 designId 再 build：旧的那份进 closedUnsaved，最终只留一份 same，别的设计不动', {
     closedUnsavedIsArray: Array.isArray(same2.changes?.closedUnsaved),
-    closedUnsavedNotEmpty: closedUnsaved.length > 0,
+    closedUnsavedHasFirstSame: closedUnsaved.includes(same1Title),
     firstBuildHadNothing: (same1.changes?.closedUnsaved ?? []).length === 0,
-    oneDocLeft: readDocs(ctx).length === 1,
-    onlySameDocLeft: readDocs(ctx)[0]?.designId === 'same',
-  }, { closedUnsaved, docs: docsBrief(ctx) })
+    fiveDocsOpen: readDocs(ctx).length === 5,
+    oneSameDoc: readDocs(ctx).filter((doc) => doc.designId === 'same').length === 1,
+    sameDocIsSecond: readDocs(ctx).some((doc) => doc.title === same2.changes?.document?.title && doc.designId === 'same'),
+  }, { closedUnsaved, same1Title, docs: docsBrief(ctx) })
 
   // 11. 返回形状
   const samples = [buildB, buildA2, buildD, same2].map((result, index) => ({ index, changes: result?.changes }))
-  check('11', '返回形状：closedUnsaved 仍是数组，sweptPreviousDesigns 是数组且元素含 designId/closed', {
+  check('11', '返回形状：closedUnsaved 仍是数组，sweptPreviousDesigns 是数组（D3 下这一串都为空）', {
     closedUnsavedIsArray: samples.every((sample) => Array.isArray(sample.changes?.closedUnsaved)),
     sweptIsArray: samples.every((sample) => Array.isArray(sample.changes?.sweptPreviousDesigns)),
     sweptEntriesWellFormed: samples.every((sample) => (sample.changes?.sweptPreviousDesigns ?? [])
       .every((entry) => typeof entry?.designId === 'string' && Array.isArray(entry?.closed))),
-    nonTrivialSweepSeen: samples.some((sample) => (sample.changes?.sweptPreviousDesigns ?? []).length > 0),
+    // D3 之后，活文档不再被别的 designId 的 build 清扫；这串样例里不该有 swept 条目。
+    // 「清扫真的发生」由 s4/s7 通过直接关掉旧文档（账本还以为它开着）来覆盖。
+    noNonTrivialSweepForLiveDocs: samples.every((sample) => (sample.changes?.sweptPreviousDesigns ?? []).length === 0),
   }, samples.map((sample) => ({
     index: sample.index,
     closedUnsaved: sample.changes?.closedUnsaved,
@@ -480,7 +525,9 @@ await scenario('s1', {}, async (ctx) => {
   // 19. G1：建文档请求必须带本会话 sessionId —— 桥接器按它做跨会话清扫，
   // 不带的话生产条目落成 sessionId=null，跨会话过滤形同虚设。假 worker 把
   // build/newDocument/cleanup 的 args.sessionId 都记进了流水，直接对值。
-  const expectedSession = `mcp:${ctx.session.child.pid}`
+  // 2.0.0 的会话 id 是稳定 UUID（client-id.cfg）或 env SW_MCP_SESSION_ID（本测试钉的）,
+  // 不是 mcp:<pid>。用同一个 ctx.sessionId 对 build/create/cleanup 三处取值。
+  const expectedSession = ctx.sessionId
   const buildOps = readOps(ctx).filter((entry) => entry.op === 'build')
   const createOps = readOps(ctx).filter((entry) => entry.op === 'newDocument')
   const cleanupOps = readOps(ctx).filter((entry) => entry.op === 'cleanup')
@@ -530,11 +577,13 @@ await scenario('s14', {}, async (ctx) => {
     directoryCode: codeOf(directory),
     outsideMessage: String(outside?.extra?.error?.message ?? '').slice(0, 200),
   })
-  // 21. G2：服务把 inspect action="verify" 的结果写进 review/live.json 的 record.verify。
-  // PTC 模式下审查门看不到 verify 的子调用返回，只能读这里；没有这条，门要么走豁免、
-  // 要么永远 VERIFY_NOT_RUN。空 expect → not-run（不碰 runCheck，离线可跑）。
+  // 21. G2：服务把 **qa action="verify"**（2.0.0 从 inspect 拆到 qa 组）的结果写进
+  // review/live.json 的 record.verify。PTC 模式下审查门看不到 verify 的子调用返回，
+  // 只能读这里；没有这条，门永远 VERIFY_NOT_RUN。空 expect → not-run（不碰 runCheck）。
   const buildG2 = requireOk(await buildRun(ctx, 'G2'), 'build G2（给 verify 一个 revision）')
-  const verifyResult = await ctx.session.tool('inspect', { action: 'verify', designId: 'G2', expect: {} })
+  const activateQa = await ctx.session.tool('catalog', { action: 'activate', capability: 'qa' })
+  requireOk(activateQa, 'activate qa（verify 在 qa 组，默认工具面没有它）')
+  const verifyResult = await ctx.session.tool('qa', { action: 'verify', designId: 'G2', expect: {} })
   let live = null
   try {
     live = JSON.parse(readFileSync(join(dataDir, 'review', 'live.json'), 'utf8'))
@@ -584,36 +633,48 @@ await scenario('s2', { sweep: false }, async (ctx) => {
 await scenario('s3', {}, async (ctx) => {
   const buildA = requireOk(await buildRun(ctx, 'A'), 'build A')
   const aTitle = buildA.changes?.document?.title
+  // 2.0.0 的 deliver 会 save → 关掉重开回读 → 再关掉；成功时 server 里
+  // `sessionDocs.delete(designId)` 把这份设计销账（server.mjs:6926），存过盘的不再进清扫。
   const delivered = requireOk(await ctx.session.tool('deliver', { designId: 'A', kind: 'sldprt' }), 'deliver A sldprt')
+  const target = delivered.changes?.delivery?.targetPath
+  const saveIndex = opIndex(ctx, (entry) => entry.op === 'save' && entry.args.designId === 'A')
   const buildB = requireOk(await buildRun(ctx, 'B'), 'build B')
-  const saveIndex = opIndex(ctx, (entry) => entry.op === 'save')
-  const afterSave = readOps(ctx).slice(saveIndex + 1)
-  const aTargets = afterSave.filter((entry) => (entry.op === 'cleanup' && entry.args.designId === 'A')
+  const docsAfterB = readDocs(ctx)
+  const buildBIndex = opIndex(ctx, (entry) => entry.op === 'build' && entry.args.designId === 'B')
+  const afterSaveBeforeB = readOps(ctx).slice(saveIndex + 1, buildBIndex)
+  const aTargets = afterSaveBeforeB.filter((entry) => (entry.op === 'cleanup' && entry.args.designId === 'A')
     || (entry.op === 'close' && entry.args.title === aTitle))
-  const savedDoc = readDocs(ctx).find((doc) => doc.title === aTitle)
   // 再换一次 id：账本里已经没有 A，C 的清扫不该顺手把它收掉。
   const buildC = requireOk(await buildRun(ctx, 'C'), 'build C')
-  const afterSaveAndC = readOps(ctx).slice(saveIndex + 1)
-  const aTargetsAfterC = afterSaveAndC.filter((entry) => (entry.op === 'cleanup' && entry.args.designId === 'A')
+  const afterSaveOps = readOps(ctx).slice(saveIndex + 1)
+  const aTargetsAfterC = afterSaveOps.filter((entry) => (entry.op === 'cleanup' && entry.args.designId === 'A')
     || (entry.op === 'close' && entry.args.title === aTitle))
-  const aAfterC = readDocs(ctx).find((doc) => doc.title === aTitle)
-  check('07', '存过盘的 A 文档不再进清扫：build B / build C 都不 cleanup、不 close 它', {
-    deliverOk: delivered.status === 'ok',
-    workerMarkedSaved: Boolean(savedDoc?.path),
+  const docsAfterC = readDocs(ctx)
+  check('07', '存过盘的 A 销账不再进清扫：deliver 成功落盘，build B / build C 都不 cleanup/close A；B、C 仍活', {
+    deliverOk: delivered.status === 'ok' && delivered.changes?.delivery?.verified === true,
+    deliverWroteFile: typeof target === 'string' && existsSync(target) && statSync(target).size > 0,
+    // deliver 的关闭重开回读在 worker 里：重开的那份以路径同名标题出现、随后被关掉；
+    // 结束时 worker 里不应再有 designId=A 的活文档。
+    aNotOpenAfterDeliver: !readDocs(ctx).some((doc) => doc.designId === 'A'),
     bSweptNothing: sweptOf(buildB).length === 0,
-    bSweptNoA: !sweptOf(buildB).some((entry) => entry.designId === 'A'),
     noATargetAfterB: aTargets.length === 0,
-    aStillOpenAfterB: Boolean(savedDoc),
+    docsAfterBOnlyB: docsAfterB.length === 1 && docsAfterB[0]?.designId === 'B',
     noATargetAfterC: aTargetsAfterC.length === 0,
-    aStillOpenAfterC: Boolean(aAfterC?.path),
-    cSweptOnlyB: sweptOf(buildC).every((entry) => entry.designId !== 'A'),
-  }, { aTitle, deliveredSummary: delivered.summary, aTargets, aTargetsAfterC, docs: docsBrief(ctx) })
+    cSweptOnlyLiveB: sweptOf(buildC).length === 0,
+    afterCTwoDocs: docsAfterC.length === 2,
+    afterCBothBAndC: docsAfterC.some((doc) => doc.designId === 'B') && docsAfterC.some((doc) => doc.designId === 'C'),
+  }, { aTitle, target, deliveredSummary: delivered.summary, aTargets, aTargetsAfterC, docs: docsBrief(ctx) })
   timeline(ctx)
 })
 
 // ---------------------------------------------------------------- 8：清扫失败不阻断 + 退避
 await scenario('s4', {}, async (ctx) => {
   const buildBoom = requireOk(await buildRun(ctx, 'BOOM'), 'build BOOM')
+  // D3 下还开着的文档不会被别的 id 的 build 当旧账收。要走到 sweep 的失败/退避分支，
+  // 必须让「账本里还记着、但窗口已经不在」：经作业通道在 worker 侧直接关掉 BOOM 的
+  // 文档（不经过 workspace close，所以 sessionDocs 账本仍留着它）。
+  const closedBoom = await seedViaJob(ctx, 'close', { title: buildBoom.changes?.document?.title, allowDirty: true }, 'close-boom-doc')
+  requireOk({ status: closedBoom?.state === 'succeeded' ? 'ok' : 'failed', summary: JSON.stringify(closedBoom?.error ?? closedBoom?.state) }, 'job close BOOM doc')
   // 紧接着的 build x 撞上 BOOM：cleanup{BOOM} 失败，但不阻断 x，错误码写进返回。
   const buildX = requireOk(await buildRun(ctx, 'x'), 'build x（清扫 BOOM 失败）')
   const sweptX = sweptOf(buildX)
@@ -661,18 +722,20 @@ await scenario('s5', {}, async (ctx) => {
   const sweptXSecond = sweptOf(buildXSecond)
   const sweptY = sweptOf(buildY)
   const docsDuringConcurrent = docsBrief(ctx)
-  // 收尾：再建一次 X，把仍在账本里的 Y 收掉，证明并发留下的是可回收旧账。
-  const buildXFinal = requireOk(await buildRun(ctx, 'X'), 'build X（收并发留下的 Y）')
+  // 收尾：再建一次 X。D3 下 Y 仍开着 → 不被当旧账扫；X 自己的旧文档被同 id cleanup 换新。
+  const buildXFinal = requireOk(await buildRun(ctx, 'X'), 'build X（Y 仍开着，不清扫）')
   const sweptFinal = sweptOf(buildXFinal)
   const docs = readDocs(ctx)
-  check('09', '同 designId 并发：in-flight 计数让 Y 不把正在建的 X 当旧账收；收尾后只剩 1 份当前文档', {
+  const xDocs = docs.filter((doc) => doc.designId === 'X')
+  check('09', '同 designId 并发：in-flight 计数 + D3 下不把正在建的 X / 活着的 Y 当旧账收；收尾后 X、Y 各一份', {
     ledgerHadX: sweptOf(buildXFirst).length === 0,
     bothOk: buildXSecond.status === 'ok' && buildY.status === 'ok',
     xSelfSweepEmpty: sweptXSecond.every((entry) => entry.designId !== 'X'),
     yDoesNotSweepX: !sweptY.some((entry) => entry.designId === 'X'),
-    finalSweptY: sweptFinal.some((entry) => entry.designId === 'Y'),
-    oneDocLeft: docs.length === 1,
-    onlyXDocLeft: docs[0]?.designId === 'X',
+    finalSweptNothing: sweptFinal.length === 0,
+    twoDocsLeft: docs.length === 2,
+    oneXDoc: xDocs.length === 1,
+    yStillOpen: docs.some((doc) => doc.designId === 'Y'),
   }, {
     sweptXSecond,
     sweptY,
@@ -745,18 +808,26 @@ await scenario('s6', {}, async (ctx) => {
 // 证据是服务自己写的 warn 事件（dropped/limit），以及被丢弃的条目不再有第二次 cleanup。
 await scenario('s7', { env: { SW_MCP_SESSION_SWEEP_LIMIT: '1' } }, async (ctx) => {
   const first = requireOk(await buildRun(ctx, 'BOOM1'), 'build BOOM1')
+  // 同 s4：D3 下活文档不会被扫；用作业通道在 worker 侧关掉，账本仍记着它，sweep 才会试。
+  const close1 = await seedViaJob(ctx, 'close', { title: first.changes?.document?.title, allowDirty: true }, 'close-boom1-doc')
+  requireOk({ status: close1?.state === 'succeeded' ? 'ok' : 'failed', summary: JSON.stringify(close1?.error ?? close1?.state) }, 'job close BOOM1 doc')
   const second = requireOk(await buildRun(ctx, 'BOOM2'), 'build BOOM2（撞 BOOM1 失败 + 超上限）')
+  const close2 = await seedViaJob(ctx, 'close', { title: second.changes?.document?.title, allowDirty: true }, 'close-boom2-doc')
+  requireOk({ status: close2?.state === 'succeeded' ? 'ok' : 'failed', summary: JSON.stringify(close2?.error ?? close2?.state) }, 'job close BOOM2 doc')
   const third = requireOk(await buildRun(ctx, 'okA'), 'build okA（撞 BOOM2 失败 + 超上限）')
-  const fourth = requireOk(await buildRun(ctx, 'okB'), 'build okB（正常换 id 收 okA）')
+  // okA 仍开着：D3 下 build okB 不动它（也不会被当旧账收）。
+  const fourth = requireOk(await buildRun(ctx, 'okB'), 'build okB（okA 仍活，不清扫）')
   const dropEvents = readEvents(ctx, (event) => event.tool === 'session-sweep' && /超过上限/.test(event.message ?? ''))
   // 只数 build BOOM1 之后的 cleanup{BOOM1}：build 自己那次前置 cleanup 不算清扫尝试。
   // 被上限丢掉之后，后面 build okA 的 sweep 不会再清它（流水里仍是 1 次）。
   const firstBuildIndex = opIndex(ctx, (entry) => entry.op === 'build' && entry.args.designId === 'BOOM1')
   const boom1Cleanups = readOps(ctx).slice(firstBuildIndex + 1)
     .filter((entry) => entry.op === 'cleanup' && entry.args.designId === 'BOOM1')
-  check('13', 'SW_MCP_SESSION_SWEEP_LIMIT=1：账本超上限按插入顺序丢最旧（warn 事件 dropped=1/limit=1），被丢条目不再重试', {
+  check('13', 'SW_MCP_SESSION_SWEEP_LIMIT=1：账本超上限按插入顺序丢最旧（每次 dropped=1/limit=1），被丢条目不再重试', {
     buildsOk: first.status === 'ok' && second.status === 'ok' && third.status === 'ok' && fourth.status === 'ok',
-    dropEventsTwice: dropEvents.length === 2,
+    // D3 下 okA 不再被 okB 扫掉（活文档不动），所以三次「新条目进账、超上限」各丢一条：
+    // BOOM1（BOOM2 进账时）、BOOM2（okA 进账时）、okA（okB 进账时）。
+    dropEventsThreeTimes: dropEvents.length === 3,
     eachDroppedOne: dropEvents.every((event) => event.dropped === 1),
     eachLimitOne: dropEvents.every((event) => event.limit === 1),
     boom1SweepAttemptedOnce: boom1Cleanups.length === 1,
@@ -812,10 +883,12 @@ await scenario('s9', {}, async (ctx) => {
   const wiped = requireOk(await ctx.session.tool('workspace', { action: 'cleanup' }), 'workspace cleanup')
   const afterWipe = readDocs(ctx)
   const closed = wiped.changes?.closed ?? []
-  check('15', 'create 建档后 designId 进 registry（不再是永久孤儿）', {
+  check('15', 'create 建档后以真实 designId 进 registry（不是 created:<标题> 兜底，也不再是永久孤儿）', {
     createOk: createdC.status === 'ok',
     registered: Boolean(cDoc?.designId),
-    createdPrefix: String(cDoc?.designId ?? '').startsWith('created:'),
+    // 2.0.0 的 handlePartCreate 把 designId 传给 newDocument（RegisterCreated 用它当
+    // WorkRegistry 的键）；只有拿不到 designId 时才退回 created:<标题>。
+    realDesignId: cDoc?.designId === 'C',
   }, { cTitle, cDoc })
   check('16', 'cleanup 能收掉 create 建档的文档（workspace cleanup 关掉它）', {
     cleanupReported: closed.includes(cTitle),
@@ -916,7 +989,7 @@ await scenario('s12', {}, async (ctx) => {
     foreignStillOpen: after.some((doc) => doc.sessionId === 'mcp:other-session'),
     foreignNotInClosed: !closed.some((title) => foreignDocs.some((doc) => doc.title === title)),
     skipReported: wiped.changes?.skippedOtherSession === 1,
-    cleanupCarriedSession: lastCleanupArgs.sessionId === `mcp:${ctx.session.child.pid}`,
+    cleanupCarriedSession: lastCleanupArgs.sessionId === ctx.sessionId,
   }, {
     aTitle,
     foreignDocs: foreignDocs.map((doc) => ({ title: doc.title, sessionId: doc.sessionId })),

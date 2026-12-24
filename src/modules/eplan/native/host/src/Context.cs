@@ -57,12 +57,40 @@ namespace EplanMcpHost
                 }
             }
 
+            // C-12：Resolve 是所有工具共用的「拿项目」入口，**不做只读检查**。
+            // 只读项目必须能 pages / inspect / look / check / symbols / export。
+            // 写保护只在真正落盘的写路径上用 RequireWritable / ResolveForWrite 做。
+            return project;
+        }
+
+        /// <summary>
+        /// 写路径专用：只读项目拒绝写入。
+        ///
+        /// C-12：以前这个检查放在 Resolve 里，于是连 list_pages / page_inspect /
+        /// symbol_catalog / validate / export / look 都在只读项目上抛 PROJECT_READONLY。
+        /// 读工具一律用 Resolve / FindPage / Library；真正会改项目数据的写工具
+        /// 在动手前显式调用这里（dryRun 不落盘，不拦）。
+        /// </summary>
+        public static Project RequireWritable(Project project)
+        {
+            if (project == null)
+            {
+                throw new HostException("NO_PROJECT",
+                    "EPLAN 里没有打开的项目。请先打开一个项目，并告诉我它的名字。");
+            }
             if (project.IsReadOnly)
             {
                 throw new HostException("PROJECT_READONLY",
-                    "项目是只读的（" + project.ProjectName + "），无法写入。");
+                    "项目是只读的（" + project.ProjectName + "），无法写入。查看类工具可以使用；" +
+                    "要修改请先在 EPLAN 里以可写方式打开项目。");
             }
             return project;
+        }
+
+        /// <summary>一步到位：按名字拿项目并确认可写（写工具在还没拿到 Page 时用）。</summary>
+        public static Project ResolveForWrite(string wanted)
+        {
+            return RequireWritable(Resolve(wanted));
         }
 
         /// <summary>从已打开的项目里按名字或路径找。只认已打开的，不会替你打开。</summary>
@@ -76,9 +104,8 @@ namespace EplanMcpHost
             {
                 if (string.Equals(p.ProjectName, trimmed, StringComparison.OrdinalIgnoreCase)) return p;
             }
-            // 也接受带 .elk 的文件名或完整路径。
-            string leaf = trimmed;
-            try { if (trimmed.IndexOf('\\') >= 0) leaf = Path.GetFileNameWithoutExtension(trimmed); } catch { }
+            // 也接受带 .elk 的文件名或完整路径（C-17.13：裸 "xxx.elk" 也要认）。
+            string leaf = ProjectRef.LeafName(trimmed);
             foreach (Project p in open)
             {
                 if (string.Equals(p.ProjectName, leaf, StringComparison.OrdinalIgnoreCase)) return p;

@@ -340,12 +340,13 @@ async function digestForPath(ctx, path, { cache, signal, maxImages, workRoot }) 
 }
 
 /**
- * 一条用户消息 → { userMessage, digestMessage, imageCount } | null。
+ * 扫一条用户消息里的视频目标（file 附件块 + 文本里 @ 的路径）。
  *
- * userMessage 只删掉「视频附件块」；用户打的字一律原样保留，摘要单独成一条消息，
- * 不再顶替用户说话。同一路径已在会话里有过摘要（covered）的不再注入。
+ * 单独拿出来是为了让 apply() 能先全局扫一遍窗口里的所有新录屏、再统一平分图片额度
+ * （2026 审计 C-15：以前每条消息各自 fairShares，三份分三条发就变成 4/2/0）。
  */
-async function splitMessage(ctx, message, { cache, shares, covered, budget, signal }) {
+function scanMessage(ctx, message) {
+  const content = Array.isArray(message?.content) ? message.content : []
   const targets = []
   const add = (path) => {
     const key = pathKey(path)
@@ -354,7 +355,7 @@ async function splitMessage(ctx, message, { cache, shares, covered, budget, sign
   const notes = []
   const isVideoFile = (block) => block.type === 'file' && isVideoName(block.attachment?.name)
 
-  for (const block of message.content) {
+  for (const block of content) {
     // ① file 附件块：视频
     if (isVideoFile(block)) {
       const path = ctx.get('attachments')?.fileHostPath?.(block.attachment)
@@ -373,17 +374,32 @@ async function splitMessage(ctx, message, { cache, shares, covered, budget, sign
     }
   }
 
-  const kept = message.content.filter((block) => !isVideoFile(block))
-  const removedAny = kept.length !== message.content.length
+  const kept = content.filter((block) => !isVideoFile(block))
+  const removedAny = kept.length !== content.length
+  return { targets, notes, kept, removedAny }
+}
+
+/**
+ * 一条用户消息 → { userMessage, digestMessage, imageCount } | null。
+ *
+ * userMessage 只删掉「视频附件块」；用户打的字一律原样保留，摘要单独成一条消息，
+ * 不再顶替用户说话。同一路径已在会话里有过摘要（covered）的不再注入。
+ *
+ * `planned` 是 apply() 对**本轮窗口内全部新录屏**统一分好的 pathKey → 张数（C-15）。
+ * 没有 planned（窗口外的旧消息）时才退回旧的「按本条消息平分」或沿用上次张数。
+ */
+async function splitMessage(ctx, message, { cache, shares, covered, budget, signal, planned }) {
+  const { targets, notes, kept, removedAny } = scanMessage(ctx, message)
   const fresh = targets.filter((target) => !covered.has(target.key))
   if (fresh.length === 0 && notes.length === 0 && !removedAny) return null
 
-  // 窗口内的消息（这一轮新发的）平分本轮额度；窗口外的只会是重新注入已缓存的那条，按上次的张数。
-  const shares_ = budget === null ? null : fairShares(budget, fresh.length)
+  // 没有全局计划时（窗口外的消息）：按本条消息平分或沿用上次张数。
+  const shares_ = !planned && budget !== null ? fairShares(budget, fresh.length) : null
   const digestContent = [...notes]
   for (const [index, target] of fresh.entries()) {
     const previous = shares.get(target.key) ?? DEFAULT_MAX_IMAGES
-    const maxImages = shares_ === null ? previous : Math.min(previous, shares_[index])
+    const share = planned ? (planned.get(target.key) ?? 0) : (shares_ === null ? previous : shares_[index])
+    const maxImages = Math.min(previous, share)
     const entry = await digestForPath(ctx, target.path, { cache, signal, maxImages })
     shares.set(target.key, maxImages)
     covered.add(target.key)
@@ -426,25 +442,56 @@ export function apply(ctx) {
       for (const path of Array.isArray(message.source.paths) ? message.source.paths : []) covered.add(pathKey(path))
     }
 
-    let emitted = 0
+    const isDirectMessage = (message) =>
+      message.role === 'user' && (message.source?.kind === 'user' || message.source?.kind === undefined)
+    const windowStart = messages.length - window_.length
+
+    // C-15：先按消息顺序扫一遍窗口里所有新的录屏目标（同一路径只算一次），把本轮剩余
+    // 图片额度（TURN_BUDGET - 窗口里已有的图）一次性平分后再逐条构造摘要。
+    // 三段录屏分三条用户消息发，也是 2/2/2，而不是各自 fairShares 得到的 4/2/0。
+    const freshTargets = []
+    const seenTargets = new Set()
+    for (let index = windowStart; index < messages.length; index += 1) {
+      const message = messages[index]
+      if (!isDirectMessage(message)) continue
+      try {
+        for (const target of scanMessage(ctx, message).targets) {
+          if (covered.has(target.key) || seenTargets.has(target.key)) continue
+          seenTargets.add(target.key)
+          freshTargets.push(target)
+        }
+      } catch {
+        // 某条消息扫描失败：留给主循环按原路兜底，不影响其它消息。
+      }
+    }
+    const planned = new Map()
+    if (freshTargets.length > 0) {
+      const turnShares = fairShares(Math.max(0, TURN_BUDGET - windowImages), freshTargets.length)
+      freshTargets.forEach((target, position) => planned.set(target.key, turnShares[position]))
+    }
+
     let touched = false
     const out = []
     for (let index = 0; index < messages.length; index += 1) {
       const message = messages[index]
       // 只看真正的用户输入；摘要自己那条、系统提醒、技能注入一律不碰。
-      const isDirect = message.role === 'user' && (message.source?.kind === 'user' || message.source?.kind === undefined)
-      if (!isDirect) {
+      if (!isDirectMessage(message)) {
         out.push(message)
         continue
       }
-      const inWindow = index >= messages.length - window_.length
-      const budget = inWindow ? Math.max(0, TURN_BUDGET - windowImages - emitted) : null
+      const inWindow = index >= windowStart
       try {
-        const split = await splitMessage(ctx, message, { cache, shares, covered, budget, signal: payload.signal })
+        const split = await splitMessage(ctx, message, {
+          cache,
+          shares,
+          covered,
+          budget: inWindow ? Math.max(0, TURN_BUDGET - windowImages) : null,
+          planned: inWindow ? planned : undefined,
+          signal: payload.signal,
+        })
         if (split) {
           if (split.userMessage) out.push(split.userMessage)
           if (split.digestMessage) out.push(split.digestMessage)
-          emitted += split.imageCount
           touched = true
           continue
         }

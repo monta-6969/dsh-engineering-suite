@@ -30,11 +30,11 @@ test('package.json and cordis.patch.yml declare slim SW presets (sw-native / sw-
   const bareMatches = [...patch.matchAll(/name:\s*['"]dsh-engineering-suite['"]/g)]
   assert.equal(bareMatches.length, 1, 'should declare exactly one bare-name host row for dsh.client')
 
-  for (const [id, order] of [['sw-native', 7], ['sw-assembly', 8]]) {
+  for (const [id, order] of [['freecad-draft', 6], ['sw-native', 7], ['sw-assembly', 8]]) {
     const re = new RegExp(`id:\\s*${id}[\\s\\S]{0,260}?order:\\s*${order}\\b`)
     assert.match(patch, re, `preset ${id} missing or wrong order (expected ${order})`)
   }
-  assert.equal((patch.match(/dsh-coding-next-preset\/t3code-compaction\.js/g) ?? []).length, 2, 'both SW presets must mount 170k t3code-compaction')
+  assert.equal((patch.match(/dsh-coding-next-preset\/t3code-compaction\.js/g) ?? []).length, 3, 'all 3 active presets (freecad-draft / sw-native / sw-assembly) must mount 170k t3code-compaction')
 
   // Every subpath referenced in cordis.patch.yml maps to a real file in src/
   const subpaths = [...patch.matchAll(/dsh-engineering-suite\/([A-Za-z0-9._/-]+)/g)].map((m) => m[1])
@@ -49,6 +49,14 @@ test('package.json and cordis.patch.yml declare slim SW presets (sw-native / sw-
   assert.equal(swMcp.exists, true)
   assert.equal(swMcp.config.env.SW_MCP_LANES, '1')
   assert.equal(swMcp.config.env.SW_MCP_MAX_INSTANCES, '1')
+  assert.equal(swMcp.config.env.SW_MCP_BACKGROUND, '1')
+  assert.equal(swMcp.config.env.SW_MCP_ALLOW_ACTIVE_OBJECT, '0')
+  assert.equal(swMcp.config.env.SW_MCP_INSTANCE_POLICY, 'isolated')
+  assert.equal(swMcp.config.env.SW_MCP_PRELOAD, undefined)
+  const worker = resolveSwMcp(undefined, {}, { workerTools:true })
+  assert.equal(worker.config.env.SW_MCP_BACKGROUND, '1')
+  assert.equal(worker.config.env.SW_MCP_PRELOAD, 'assembly,assembly_inspect,qa,analysis')
+  assert.match(swMcp.config.env.SW_MCP_INSTANCES_FILE, /dsh-background[\\/]instances\.json$/)
   assert.equal(resolveEplanMcp().exists, true)
 })
 
@@ -71,7 +79,7 @@ test('unified host entry mounts sw-3d-preview by default and keeps freecad-draft
   assert.equal(mountedOptIn[0].cfg.autoOpen, false)
 })
 
-test('unified browser client src/client.js matches builder and materializes freecad + sw3d sub-clients', () => {
+test('unified browser client matches builder and includes the subagent capability label slot', () => {
   const shipped = fs.readFileSync(path.join(ROOT, 'src', 'client.js'), 'utf8').replace(/\r\n/g, '\n')
   const expected = assembleClientBundle(ROOT)
   assert.equal(shipped, expected, 'src/client.js drifted from scripts/build-client.mjs output')
@@ -113,12 +121,13 @@ test('unified browser client src/client.js matches builder and materializes free
     if (spec === 'react') return fakeReact
     throw new Error(`unexpected require: ${spec}`)
   })
-  assert.deepEqual([...plugin.__subModules], ['freecad', 'sw3d'])
+  assert.deepEqual([...plugin.__subModules], ['freecad', 'sw3d', 'dispatch'])
 
   const previews = []
+  const entries = []
   const fakeCtx = {
     locale: { bind: (ns) => (k) => `${ns}.${k}`, register: () => () => {} },
-    slots: { inject: (_name, fn) => fn(), register: () => () => {} },
+    slots: { inject: (_name, fn) => fn(), register: meta => { entries.push(meta); return () => {} } },
     documentPreviews: { register: (meta) => { previews.push(meta); return () => {} } },
     sidebarRight: { registerTab: () => () => {}, openTab: () => {} },
     get(service) { return this[service] },
@@ -126,6 +135,7 @@ test('unified browser client src/client.js matches builder and materializes free
     inject(_deps, fn) { fn(this); return () => {} },
   }
   plugin.apply(fakeCtx)
+  assert.ok(entries.some(e => e.name === 'conversation.input.dock' && e.id === 'engineering-loaded-tags'))
   assert.ok(previews.some((p) => p.extensions?.some((ext) => String(ext).includes('sldprt'))), 'sw3d .sldprt preview missing')
 })
 

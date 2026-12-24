@@ -678,8 +678,9 @@ export function launchNextSteps(code) {
       ]
     case 'SW_LAUNCH_TARGET_MISSING':
       return [
-        '确认本机已安装 SOLIDWORKS',
-        '或用 SW_MCP_SW_EXE / SW_MCP_SW_LAUNCH 指向 SLDWORKS.exe / 桌面快捷方式',
+        '设置 SW_MCP_SW_LAUNCH=<SLDWORKS.exe 或 .lnk 的完整路径>（或 SW_MCP_SW_EXE=<SLDWORKS.exe 的完整路径>）后重启 broker 再重试',
+        '确认本机已安装 SOLIDWORKS 且路径存在（常见：%ProgramFiles%\\SOLIDWORKS Corp\\SOLIDWORKS\\SLDWORKS.exe）',
+        '若已设置上述环境变量，先检查它指向的文件是否存在、扩展名是否为 .exe / .lnk',
       ]
     default:
       return ['检查 SOLIDWORKS 是否能手动启动，然后重试']
@@ -714,8 +715,17 @@ export function launchFailureMessage(code, details = {}) {
         + `${minutes !== null ? `，${minutes} 分钟前` : ''}）${previous}。为了不每分钟重试把机器刷爆，`
         + `冷却期内不再自动启动。${tail}`
     }
-    case 'SW_LAUNCH_TARGET_MISSING':
-      return `找不到可执行的 SOLIDWORKS 启动入口${details.target ? `（${clipText(details.target, 160)}）` : ''}。${tail}`
+    case 'SW_LAUNCH_TARGET_MISSING': {
+      // 自动发现全部落空时把「检查过哪些候选」一并给出，用户才知道该把
+      // SW_MCP_SW_LAUNCH / SW_MCP_SW_EXE 指到哪。
+      const tried = (Array.isArray(details.candidates) ? details.candidates : [])
+        .map((item) => (typeof item === 'string' ? item : item?.path))
+        .filter((item) => typeof item === 'string' && item.length > 0)
+      const shown = tried.slice(0, 6).map((item) => clipText(item, 140))
+      const more = tried.length > shown.length ? ` 等 ${tried.length} 个` : ''
+      const candidateText = shown.length ? `已检查候选：${shown.join('；')}${more}。` : ''
+      return `找不到可执行的 SOLIDWORKS 启动入口${details.target ? `（${clipText(details.target, 160)}）` : ''}。${candidateText}${tail}`
+    }
     default:
       return `启动 SOLIDWORKS 失败（${code ?? 'UNKNOWN'}）${where}。${tail}`
   }
@@ -795,6 +805,10 @@ export async function preflightLaunch({
       markFile: file,
       failedCheck: targetFailed.id,
       detail: targetFailed.detail,
+      // launch-target 解析器给的候选路径（C5）：全落空时错误消息里要能看到检查过哪儿。
+      candidates: Array.isArray(target?.candidates) ? target.candidates : [],
+      source: target?.source ?? null,
+      hint: target?.error?.message ?? null,
     })
   }
 
@@ -1569,7 +1583,7 @@ export class InstanceManager {
       lastRot = probe.instances
       const rotPids = lastRot.map((instance) => Number(instance?.pid)).filter((pid) => Number.isInteger(pid) && pid > 0)
       const fresh = rotPids.filter((pid) => !before.has(pid))
-      if (fresh.length > 0) {
+      if (fresh.length > 0 && !launched.background) {
         // ROT 里的 pid 才是「我们的实例」最硬的证据：主采样对象优先它。
         lease = { pid: fresh[0], pids: [...new Set([...(lease.pids ?? []), ...fresh])] }
       }

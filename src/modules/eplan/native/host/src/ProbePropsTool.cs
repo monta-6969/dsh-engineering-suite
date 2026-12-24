@@ -1,4 +1,4 @@
-﻿// probe_props：试出 EPLAN 到底认哪些属性标识名，以及该怎么写进去。
+// probe_props：试出 EPLAN 到底认哪些属性标识名，以及该怎么写进去。
 //
 // 背景：`project.Properties["PROJ_XXX"]` 这种字符串索引器对所有 PROJ_ 标识名
 // 都抛 `S063109属性无效`（实测 14 个全挂），但这些属性明明在
@@ -24,6 +24,8 @@ namespace EplanMcpHost
 
             Project project = Context.Resolve(args["project"].AsString(null));
             bool write = args["write"].AsBool(false);
+            // C-12：只有 write=true 的探针才是写路径；只读项目仍可做只读探测。
+            if (write) Context.RequireWritable(project);
             string writeValue = args["writeValue"].AsString("__mcp_probe__");
 
             // 先看运行时类型上到底有哪些成员名：dump 出来的可能是别的类，

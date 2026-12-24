@@ -22,6 +22,7 @@ import { closestSymbolNames } from './fuzzy.mjs'
 import { decideLaunch } from './launch-decision.mjs'
 import { normalizeEditArgs } from './edit-args.mjs'
 import { normalizeSymbolList } from './symbol-args.mjs'
+import { ledgerProjectKey } from './project-key.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
@@ -497,12 +498,15 @@ function preferencesForStatus(limit = 10) {
 const PROJECTS_DIR = join(KNOWLEDGE_DIR, '..', 'projects')
 
 function projectDir(project) {
-  const name = String(project ?? '').trim()
-  if (name.length === 0) {
-    throw fail('BAD_ARGUMENT', '台账动作需要 project。', '传项目名，例如 "test"。')
+  // 目录名的清洗/围栏在 project-key.mjs（纯函数、有单测）：拒绝 `..`、保留设备名、
+  // 结尾点/空格，并把「项目名」与「.elk 完整路径」归一到同一个 EPLAN 项目名（C-11）。
+  let name
+  try {
+    name = ledgerProjectKey(project)
+  } catch (error) {
+    throw fail(error.code ?? 'BAD_ARGUMENT', error.message, error.detail)
   }
-  // 项目名会变成目录名：把 Windows 不允许的字符换掉，防止路径穿越。
-  return join(PROJECTS_DIR, name.replace(/[\\/:*?"<>|]/g, '_'))
+  return join(PROJECTS_DIR, name)
 }
 
 function readPlan(project) {
@@ -564,12 +568,27 @@ function writeLocks(project, pages) {
   return file
 }
 
-/** 占位的有效期：会话崩了或被遗忘时，六小时后自动失效，不让人永久卡死。 */
+/**
+ * 占位记录的保留期：会话崩了或被遗忘时，六小时后自动失效，不让人永久卡死。
+ *
+ * 注意它与「写入门」CLAIM_GUARD_MS（20 分钟）**不是同一个 TTL**，这是有意设计：
+ *   - 占位记录（谁负责这一页）保留 6 小时，给 page_create / 展示用；
+ *   - 真正挡住其它会话 page_edit / page_delete 的窗口只有 20 分钟，每次成功写入会续期；
+ *     超过 20 分钟没人写，说明那个会话多半已经放下这一页，别人可以直接接手。
+ * brief 会同时给出这两个数字（见 S-3 文档化），别把 6 小时当成「6 小时都不能动」。
+ */
 const LOCK_TTL_MS = 6 * 3600 * 1000
 
 const lockAge = (holder) => {
   const at = Date.parse(holder?.at ?? '')
   return Number.isFinite(at) ? Date.now() - at : Infinity
+}
+
+/** 这条占位是不是当前进程自己留的（旧格式没有 by，退回 owner === mcp:<pid>）。 */
+function isOwnLock(holder) {
+  if (!holder || typeof holder !== 'object') return false
+  const me = ownerTag()
+  return holder.by === me || holder.owner === me
 }
 
 function claimPage({ project, page, owner }) {
@@ -578,14 +597,20 @@ function claimPage({ project, page, owner }) {
   const holder = locks.pages[page]
   // 过期的占位不算占：否则一次崩掉的会话会把这一页永久锁住。
   const stale = holder !== undefined && lockAge(holder) > LOCK_TTL_MS
-  if (holder && holder.owner && owner && holder.owner !== owner && !stale) {
+  // 自己（同一 MCP 进程）留下的占位永远不算冲突，不管当初显示的 owner 标签是什么。
+  // 2026 审计 C-4：以前省略 owner 记成 "unknown"，claimGuard 拿它跟 mcp:<pid> 比较，
+  // 结果是会话自己 claim 的页自己改不了、claim 后 page_create 还报占位失败。
+  const mine = isOwnLock(holder)
+  if (holder && holder.owner && !mine && !stale) {
     throw fail(
       'PAGE_LOCKED',
       `页「${page}」正被 ${holder.owner} 占着（${holder.at}）。`,
       '换一页，或等对方 release；不要两个会话同时改同一页。',
     )
   }
-  locks.pages[page] = { owner: owner || 'unknown', at: new Date().toISOString() }
+  // owner 只是给人看的标签；归属按当前进程（by）识别。省略时记当前进程 mcp:<pid>。
+  const label = typeof owner === 'string' && owner.trim().length > 0 ? owner.trim() : ownerTag()
+  locks.pages[page] = { owner: label, at: new Date().toISOString(), by: ownerTag() }
   const file = writeLocks(project, locks.pages)
   return { claimed: true, page, owner: locks.pages[page].owner, file, ...(stale ? { tookOverStale: page } : {}) }
 }
@@ -617,6 +642,10 @@ function activeLocks(project) {
  * 而改页撞车的代价小（重画一次就行），所以只挡「20 分钟内还活着」的占位，
  * 一个已经关掉的会话留下的旧占位不该把这一页锁半天。
  * 传给 page_edit / page_delete 的 force=true 可以明确接手。
+ *
+ * 占位记录的保留期是 LOCK_TTL_MS（6 小时），但**这里只挡 20 分钟**；每次成功写入
+ * 都把 at 刷新到当前时刻（续期）。两个 TTL 的差别在 brief.lockPolicy 里写明（S-3）。
+ * 读操作（set_properties 只传 get 等）不走这里：不占位、不续期、也不被别人的占位挡。
  */
 const CLAIM_GUARD_MS = 20 * 60 * 1000
 
@@ -624,7 +653,8 @@ function claimGuard(project, page, { force = false } = {}) {
   if (!project || !page) return null
   const locks = readLocks(project)
   const holder = locks.pages[page]
-  const mine = holder?.owner === ownerTag()
+  // 自己是按进程识别的（by），不是拿调用方给的 owner 字符串比。C-4。
+  const mine = isOwnLock(holder)
   if (holder && !mine && !force && lockAge(holder) < CLAIM_GUARD_MS) {
     const minutes = Math.max(1, Math.round(lockAge(holder) / 60000))
     throw fail(
@@ -633,8 +663,17 @@ function claimGuard(project, page, { force = false } = {}) {
       '改别的页，或确认那个会话已经结束后传 force=true 接手；不要两个会话同时改同一页。',
     )
   }
-  writeLocks(project, { ...locks.pages, [page]: { owner: ownerTag(), at: new Date().toISOString() } })
+  writeLocks(project, { ...locks.pages, [page]: { owner: ownerTag(), at: new Date().toISOString(), by: ownerTag() } })
   return { claimed: true, page, ...(holder && !mine ? { tookOverFrom: holder.owner } : {}) }
+}
+
+/** brief.lockPolicy：把「占位 6 小时 / 写入门 20 分钟」两个 TTL 说清楚（审计 S-3）。 */
+const LOCK_POLICY = {
+  claimTtlHours: Math.round(LOCK_TTL_MS / 3600000),
+  writeGuardMinutes: Math.round(CLAIM_GUARD_MS / 60000),
+  note:
+    'locks 是占位记录（保留 6 小时，给 page_create 与展示用）。其它会话的 page_edit / page_delete 只被挡 20 分钟；'
+    + '每次成功写入会续期，超过 20 分钟没写的占位可被其它会话直接接手（不用 force）。',
 }
 
 // ---------------------------------------------------------------------------
@@ -737,7 +776,12 @@ function callBridge(op, args, options = {}) {
     }, timeoutMs)
 
     pending.set(id, { resolve: resolvePromise, reject: rejectPromise, timer })
-    child.stdin.write(`${JSON.stringify({ id, op, args })}\n`, (error) => {
+    // 2026 审计 C-5(a)：桥接器按 args["timeoutMs"] 决定等 EPLAN 多久（缺省 120 s），
+    // 以前 JS 只用自己的 setTimeout，bridge 永远按 120 s 干等/占着 IPC 锁。
+    // 把同一个预算显式写进 args（宿主工具忽略不认识的键），JS 超时与 bridge 超时对齐。
+    // 注意：超时值取整到毫秒、最少 1，避免 0/NaN 被 bridge 当成「缺省」。
+    const wireArgs = { ...(args ?? {}), timeoutMs: Math.max(1, Math.round(timeoutMs)) }
+    child.stdin.write(`${JSON.stringify({ id, op, args: wireArgs })}\n`, (error) => {
       if (!error) return
       pending.delete(id)
       clearTimeout(timer)
@@ -929,14 +973,17 @@ async function statusResult() {
     // 桥接通了但项目没加载也是 ready:false —— 这种最容易被当成「没事」继续往下调，
     // 然后每一步都报 EPLAN_NOT_RUNNING。这里把话说透。
     if (result.ready !== true) {
+      // 5.3：宿主 status 不产 eplanCode 时，以前一律退回 EPLAN_NOT_RUNNING → 让模型去
+      // launch，其实 EPLAN 连着、只差 open_project。按 currentProject 显式映射 NO_PROJECT。
+      const noProject = (result.currentProject ?? null) === null
+      const notReadyCode = result.eplanCode ?? (noProject ? 'NO_PROJECT' : undefined)
       Object.assign(
         result,
         notReadyFields({
-          message:
-            (result.currentProject ?? null) === null
-              ? 'EPLAN 连着，但没有加载任何项目（API 只在项目加载后可用）。'
-              : 'EPLAN 连着，但还没就绪。',
-          code: result.eplanCode,
+          message: noProject
+            ? 'EPLAN 连着，但没有加载任何项目（API 只在项目加载后可用）。'
+            : 'EPLAN 连着，但还没就绪。',
+          code: notReadyCode,
           processes: eplanProcessIds(),
         }),
       )
@@ -1107,7 +1154,7 @@ async function invokeLook(args) {
           ...(result.graphicalConnections ? { connections: result.graphicalConnections.count ?? 0 } : {}),
           hint:
             '图就是这页现在的样子，直接看。要每个对象的坐标用 page_inspect{format:"structure",view:"list"}；'
-            + '要引脚相对坐标用 view:"full"；要完整原始字段给 detail:true。',
+            + '要引脚绝对坐标用 view:"full"；要完整原始字段给 detail:true。',
         }
     const blocks = [{ type: 'text', text: JSON.stringify(summary) }]
     const imagePath = result.imagePath
@@ -1384,6 +1431,27 @@ const createMemo = new Map()
 const CREATE_IDEMPOTENT_MS = 3 * 60 * 1000
 
 const ownerTag = () => `mcp:${process.pid}`
+
+/**
+ * 作废 page_create 的幂等缓存（C-6）。
+ *
+ * 缓存只说明「这一页在 Memo 记下的那一刻长这样」。页被删掉（page_delete）或被
+ * page_edit 改过（插了元件/画了图/改了属性）之后，旧定义再提交就必须真的落到 EPLAN，
+ * 不能再回 unchanged。project 省略时按页名匹配所有项目键（同名页在任何项目里都算变过）。
+ */
+function invalidateCreateMemo(page, project) {
+  if (typeof page !== 'string' || page.length === 0) return
+  for (const key of [...createMemo.keys()]) {
+    const cut = key.indexOf('|')
+    const keyProject = cut >= 0 ? key.slice(0, cut) : ''
+    const keyPage = cut >= 0 ? key.slice(cut + 1) : key
+    if (keyPage !== page) continue
+    // keyProject 为空 = 建页时省略了 project（用当前项目），删/改页时可能带了项目名：
+    // 这种未知项目的记录也一并作废，宁可贵一次重新建页，也不能回一个假的 unchanged。
+    if (project !== undefined && project !== null && keyProject !== '' && keyProject !== String(project)) continue
+    createMemo.delete(key)
+  }
+}
 
 // ---------------------------------------------------------------------------
 // 常驻元件热表
@@ -1723,7 +1791,10 @@ async function briefResult(args = {}) {
     try {
       const plan = readPlan(project)
       out.plan = { count: plan.entries.length, byStatus: planStatusOf(plan.entries) }
-      out.locks = readLocks(project).pages
+      // 只回还没过保留期的占位；并在 locks 旁边写明两个 TTL（占位 6 小时 / 写入门 20 分钟），
+      // 别让模型把「6 小时保留」误当成「6 小时都不能动」（S-3）。
+      out.locks = activeLocks(project)
+      out.lockPolicy = LOCK_POLICY
     } catch {
       // 台账是桥本地的，读不到就不给，不影响开工。
     }
@@ -1736,9 +1807,25 @@ async function briefResult(args = {}) {
 
   if (out.ready !== true) {
     // brief 是最容易「看到 ready:false 就再 brief 一次」的地方，指引跟前一步一样。
+    // 5.3：桥接通但没项目时，以前 out.eplan/out.message/out.eplanCode 全缺 → 模型只看到
+    // ready:false，nextSteps 还被默认成 launch。这里把原因和 NO_PROJECT 一起补齐。
+    let notReadyMessage = out.eplan?.message
+    let notReadyCode = out.eplan?.code
+    if (status && out.ready !== true) {
+      const noProject = (status.currentProject ?? null) === null
+      notReadyCode = status.eplanCode ?? notReadyCode ?? (noProject ? 'NO_PROJECT' : undefined)
+      notReadyMessage = noProject
+        ? 'EPLAN 连着，但没有加载任何项目（API 只在项目加载后可用）。'
+        : 'EPLAN 连着，但还没就绪。'
+      out.eplan = {
+        reachable: true,
+        ...(notReadyCode ? { code: notReadyCode } : {}),
+        message: notReadyMessage,
+      }
+    }
     Object.assign(
       out,
-      notReadyFields({ message: out.eplan?.message, code: out.eplan?.code, processes: ids }),
+      notReadyFields({ message: notReadyMessage, code: notReadyCode, processes: ids }),
     )
   } else {
     out.hint =
@@ -1815,6 +1902,11 @@ function startJob({ kind, key, page, project, run }) {
       job.state = 'done'
       job.result = result
       job.finishedAt = Date.now()
+      // 任务正常完成（且不是 blocked 结果）= 上一次「被对话框挡住」的判断已经过时：
+      // 清掉熔断，后续 request 正常放行。注意 blocked 的 present 也是 resolve 回来的，
+      // 不能把它当成功清掉刚 markStuck 的熔断。
+      // 2026 审计 C-5(b)：以前只 markStuck、不 clear，慢而健康的渲染会误锁同一页 90 秒。
+      if (job.kind === 'present' && job.key && result?.blocked !== true) recentStuck.delete(job.key)
     },
     (error) => {
       job.state = 'failed'
@@ -1927,16 +2019,9 @@ function jobPayload(job, extra = {}) {
     return { ...base, error: job.error, hint: '这一任务失败了。EPLAN 被对话框挡住时先让用户按 Esc，不要连续重试。' }
   }
   if (job.state === 'running') {
-    if (job.unresponsive) {
-      return {
-        ...base,
-        epanUnresponsive: true,
-        hint:
-          'EPLAN 主线程没回话（2 秒探针超时）：几乎可以断定正压着一个模态框。'
-          + '别再 wait、也别重发同一个任务 —— 让用户切到 EPLAN 按 Esc 或点掉那个框，回一句后再继续。'
-          + '这一步没有任何东西被改坏，页面内容以最近一次渲染图为准。',
-      }
-    }
+    // 只有桥接器真的报 EPLAN_BLOCKED_BY_DIALOG / EPLAN_TIMEOUT 才判「被挡住」。
+    // 不再在任务运行中途塞一个 status 探针：bridge 是单线程按行处理的，任务没完时
+    // 探针只能排在后面，2 秒超时必然把「慢但健康」误判成模态框（C-5(b)）。
     return {
       ...base,
       hint: `还在跑（${Math.round(base.elapsedMs / 1000)} 秒）。稍后用 workspace({action:"wait", jobId:"${job.id}"}) 取结果；等的期间可以干别的，别重复提交同一个任务。`,
@@ -1956,38 +2041,18 @@ function jobBlocks(job, extra) {
 }
 
 /**
- * EPLAN 主线程还答不答话。
+ * 等一个 job 到点或完成。
  *
- * 模态框（含 EPLAN 自己的「硬件错误/存储器访问受阻」）会占住主线程，这时候连 status
- * 都回不来。用 2 秒的探针，不是用来杀任务，只用来**提前收摊**：
- * 2026-11-24 session-400917a2 里 present 卡在对话框后面，模型连 wait 三次，
- * 每次干等 25 秒（t4/5→t4/7 白烧 80 秒）。探针把「是不是卡住了」变成 2 秒内可知。
+ * 2026 审计 C-5(b)：这里以前会在任务跑了 10 秒后往同一个单线程 bridge 塞一个 2 秒的
+ * `status` 探针。任务没完成时探针只能排在后面，2 秒必然超时，于是任何超过 ~12 秒的
+ * 正常 present 都被错误标成 `epanUnresponsive`，还对同一页 markStuck 90 秒。
+ * 现在只等：任务是否被对话框挡住由桥接器自己的错误码（EPLAN_BLOCKED_BY_DIALOG /
+ * EPLAN_TIMEOUT）决定；等不到就如实返回 running + jobId，让调用方稍后 wait。
  */
-async function eplanUnresponsive() {
-  try {
-    await callBridge('status', {}, { timeoutMs: 2000 })
-    return false
-  } catch {
-    return true
-  }
-}
-
 async function settleJob(job, timeoutMs) {
-  const startedAt = Date.now()
-  const deadline = startedAt + timeoutMs
-  let probed = false
+  const deadline = Date.now() + timeoutMs
   while (job.state === 'running' && Date.now() < deadline) {
     await new Promise((resolveWait) => setTimeout(resolveWait, 250))
-    // 10 秒还没完就先探一次：跑得慢和卡死了是两件事，不能都让调用方干等。
-    // （一次正常渲染是 1~3 秒；10 秒还在跑，多半是撞上了模态框。）
-    if (!probed && Date.now() - startedAt > 10000 && job.state === 'running') {
-      probed = true
-      if (await eplanUnresponsive()) {
-        job.unresponsive = true
-        if (job.kind === 'present') markStuck(job.key)
-        break
-      }
-    }
   }
   return job
 }
@@ -2042,7 +2107,7 @@ regTool(
       'open_page 切页（只切软件内的当前页，不动窗口状态：不最大化、不置顶、不抢前台）；\n' +
       'present 切页+出图（同上，不提窗口；wait:false 先回 jobId，再用 wait 取）；\n' +
       'follow 跟随：写入后自动在 EPLAN 打开那一页（默认开，throttleMs 节流）；\n' +
-      'plan_get/plan_put 读写页台账；claim/release 占位防两个会话改同一页。',
+      'plan_get/plan_put 读写页台账；claim/release 占位防两个会话改同一页（占位留 6 小时；别人的写入门 20 分钟、写入续期；自己占的可写）。',
     inputSchema: z.object({
       action: z
         .enum([
@@ -2070,7 +2135,7 @@ regTool(
       project,
       page: z.string().optional().describe('页名，例如 "=MI/13"（present / claim 等用）'),
       jobId: z.string().optional().describe('wait 要等的 jobId（present/export wait:false 返回）'),
-      owner: z.string().optional().describe('claim 的负责人；省略记为当前进程'),
+      owner: z.string().optional().describe('claim 的负责人显示名；省略记为当前进程（mcp:<pid>）。归属按当前进程识别，自己占的页自己可写'),
       dryRun: z.boolean().optional().describe('create_project 只回报会建在哪、用哪个模板，不真的创建'),
       list: z
         .object({
@@ -2106,6 +2171,12 @@ regTool(
         .boolean()
         .optional()
         .describe('launch 用：EPLAN 已经就绪时仍然再起一个实例（默认不，避免多实例抢项目锁）'),
+      eplanExe: z
+        .string()
+        .optional()
+        .describe('launch 用：Eplan.exe 的完整路径；省略用配置里的 eplanExe（setup 发现的安装位置）。不要传 .elk'),
+      variant: z.string().optional().describe('launch 用：EPLAN 变体，例如 "Electric P8"；省略用配置里的 eplanVariant'),
+      projectPath: z.string().optional().describe('launch 用：启动时要加载的 .elk 完整路径（和 exe 的 path 分开；也可把 .elk 直接写在顶层 path）'),
       present: z
         .object({
           width: z.number().int().min(400).max(4000).optional().describe('渲图宽度，默认 2000'),
@@ -2235,14 +2306,41 @@ regTool(
               '确实要再起一个才传 force:true。',
           })
         }
-        const elk = args.project || args.name ? projectElkPath({ name: args.name ?? args.project, path: args.path, dir: args.dir }) : null
+        // 2026 审计 C-10：
+        //   - 配置里的 eplanExe / eplanVariant 以前从不发给 bridge → 非默认安装目录/版本启动失败；
+        //   - 顶层 `path` 被当可执行文件发出去，传 .elk 会让 bridge 把图纸当 exe 启动。
+        // 现在：`path`/`eplanExe` 只当 exe（.elk 除外），项目路径单独解析后走 args.project。
+        const rawPath = typeof args.path === 'string' ? args.path.trim() : ''
+        const pathIsElk = rawPath.length > 0 && /\.elk$/i.test(rawPath)
+        const rawExe = typeof args.eplanExe === 'string' ? args.eplanExe.trim() : ''
+        const exe = rawExe
+          || (rawPath.length > 0 && !pathIsElk && /\.exe$/i.test(rawPath) ? rawPath : '')
+          || (typeof config.eplanExe === 'string' && config.eplanExe.trim() ? config.eplanExe.trim() : '')
+          || DEFAULTS.eplanExe
+        const rawVariant = typeof args.variant === 'string' ? args.variant.trim() : ''
+        const variant = rawVariant
+          || (typeof config.eplanVariant === 'string' && config.eplanVariant.trim() ? config.eplanVariant.trim() : '')
+          || DEFAULTS.eplanVariant
+        const rawProjectPath = typeof args.projectPath === 'string' && args.projectPath.trim()
+          ? args.projectPath.trim()
+          : typeof args.elk === 'string' && args.elk.trim()
+            ? args.elk.trim()
+            : typeof openOpts.path === 'string' && openOpts.path.trim()
+              ? openOpts.path.trim()
+              : pathIsElk
+                ? rawPath
+                : ''
+        const projectName = args.name ?? args.project
+        const elk = projectName || rawProjectPath
+          ? projectElkPath({ name: projectName, path: rawProjectPath || undefined, dir: args.dir })
+          : null
         let launched
         try {
           launched = await callBridge(
             'launch',
             {
-              ...(args.path ? { path: args.path } : {}),
-              ...(args.variant ? { variant: args.variant } : {}),
+              path: exe,
+              variant,
               ...(elk ? { project: elk } : {}),
             },
             { timeoutMs: 90000 },
@@ -2342,13 +2440,14 @@ regTool(
       case 'plan_get': {
         need(args, ['project'], 'plan_get')
         const plan = readPlan(args.project)
-        const locks = readLocks(args.project)
+        const locks = activeLocks(args.project)
         return ok({
           project: args.project,
           file: plan.file,
           count: plan.entries.length,
           entries: plan.entries,
-          locks: locks.pages,
+          locks,
+          lockPolicy: LOCK_POLICY,
         })
       }
       case 'plan_put': {
@@ -2390,7 +2489,43 @@ const SYMBOL_CONCEPTS = [
 function conceptHits(keyword) {
   const text = String(keyword ?? '').trim()
   if (text.length === 0) return []
-  return SYMBOL_CONCEPTS.filter((entry) => entry.match.some((word) => text.includes(word) || word.includes(text)))
+  // 2026 审计 C-17.8：`word.includes(text)` 让单字「电」命中「电源/进线」等任何含该字的概念，
+  // 返回一组不精确的对应表。规则：text 包含完整关键词，或与关键词完全相等；
+  // 只有 text 长度 ≥ 2 时才允许它作为词的一部分（如「断路器」→「微型断路器」）。
+  return SYMBOL_CONCEPTS.filter((entry) =>
+    entry.match.some((word) => text === word || text.includes(word) || (text.length >= 2 && word.includes(text))),
+  )
+}
+
+/**
+ * 决定 symbols 这一批查哪个库（C-17.7）。
+ *
+ * 以前 pins 用 `args.library ?? normalized.library`：条目里写 SPECIAL、外层写 GB_symbol 时
+ * 只看 normalized.libraries 的长度（1）不报错，最后静默查了外层库 → 查错库还拿到「成功」。
+ * 规则：外层显式 library 优先；条目里的库与外层不一致 → 明确报错（不静默覆盖），
+ * 无外层时条目牵涉多个库仍按原样报「按库分批」。
+ */
+function resolveSymbolLibrary(args, normalized) {
+  const outer = typeof args.library === 'string' && args.library.trim() ? args.library.trim() : null
+  if (outer) {
+    const conflicts = normalized.libraries.filter((library) => library !== outer)
+    if (conflicts.length > 0) {
+      throw fail(
+        'BAD_ARGUMENT',
+        `外层 library 是「${outer}」，但 symbols 条目里写了别的库：${conflicts.join('、')}。一次只能查一个库。`,
+        '按库分批：同一个库的符号放一批；或者去掉外层 library，让条目自带的库生效（整批只允许一个库）。',
+      )
+    }
+    return outer
+  }
+  if (normalized.libraries.length > 1) {
+    throw fail(
+      'BAD_ARGUMENT',
+      `这一批符号牵涉多个库（${normalized.libraries.join('、')}），一次只能查一个库。`,
+      '按库分批查：同一个库的符号放一次，换库再调一次。',
+    )
+  }
+  return normalized.library ?? undefined
 }
 
 /** 挑一个没被占用的临时页名：=TMP/90 起，往后找到空号为止。 */
@@ -2572,6 +2707,10 @@ regTool(
       width: z.number().int().min(600).max(6000).optional().describe('visual 出图宽度，默认 2400'),
       concept: z.string().optional().describe('annotate 的工程概念，例如 两极断路器'),
       usage: z.string().optional().describe('annotate 的用途说明'),
+      verified: z
+        .boolean()
+        .optional()
+        .describe('annotate 用：这条语义是否已经用户/真机确认过（true → source:"verified"；默认 false → source:"derived"）'),
     }),
   },
   async (args) => {
@@ -2700,30 +2839,25 @@ regTool(
             '照这个写：symbol_catalog{action:"pins", symbols:["FA3","TLRU"]}；库名整批写一次 library:"GB_symbol"。',
           )
         }
-        if (normalized.libraries.length > 1) {
-          throw fail(
-            'BAD_ARGUMENT',
-            `这一批符号牵涉多个库（${normalized.libraries.join('、')}），一次只能查一个库。`,
-            '按库分批查：同一个库的符号放一次，换库再调一次。',
-          )
-        }
+        const effectiveLibrary = resolveSymbolLibrary(args, normalized)
         const pinned = await invoke('symbol_info', {
           project: args.project,
-          library: args.library ?? normalized.library ?? undefined,
+          library: effectiveLibrary,
           symbols: list,
         })
         // 查过就进热表：下次开工这几条直接常驻，不用再查（PTC 新进程没有上一步的记忆）。
-        if (!pinned?.isError) recordSymbolUse(list, args.library)
+        if (!pinned?.isError) recordSymbolUse(list, effectiveLibrary)
         // 有图鉴的直接给样子：逐张（最多 4 张），配着引脚看比只读名字准。
         return withImages(pinned, list, 4)
       }
       case 'visual': {
         // 和 pins 一样收 [{symbol,library}] 写法：外面这一层直接把名字取出来。
+        // 库冲突同样明确报错，不再静默用外层库覆盖条目库（C-17.7）。
         const wanted = normalizeSymbolList(args.symbols, args.symbol ?? null)
         return symbolVisualSheet({
           project: args.project,
           symbols: wanted.list,
-          library: args.library ?? wanted.library ?? undefined,
+          library: resolveSymbolLibrary(args, wanted),
           cols: args.cols,
           width: args.width,
         })
@@ -2742,6 +2876,9 @@ regTool(
           library: args.library,
           concept: args.concept,
           usage: args.usage,
+          // C-17.1：宿主 KnowledgeTool 读 args["verified"] 决定 source；以前 JS 没这个参数，
+          // 于是永远写 derived，文档里的「可标 verified」落空。现在显式透传。
+          verified: args.verified === true,
         })
       default:
         throw fail(
@@ -2817,8 +2954,9 @@ regTool(
         .describe('声明式布局：给了之后 at 可写 "列/行" 代替绝对坐标，如 "0/bus"；改尺寸只改 layout'),
       reveal,
       width,
-      template: z.string().optional().describe('页面模板（宏文件）绝对路径'),
-      dryRun: z.boolean().optional().describe('只校验并报告将创建什么，不写'),
+      // 以前这里有个 template「页面模板（宏文件）绝对路径」：宿主 PageCreateTool 从来没读过它，
+      // 传了也无效（审计 C-6 / C-17.4）。参数已移除，别再留一个假开关。
+      dryRun: z.boolean().optional().describe('只校验并报告将创建什么，不写（不进入幂等缓存、不自动占位）'),
       force: z
         .boolean()
         .optional()
@@ -2844,17 +2982,22 @@ regTool(
     }
 
     // 幂等：完全相同的定义在短时间内重复提交，直接说「已经是这一版」，不再重建。
+    // 签名必须覆盖所有影响结果的输入：以前漏了 append；template 已从工具面移除（宿主
+    // 从未实现），dryRun 则根本不进缓存/不占位（C-6）。
+    const dryRun = args.dryRun === true
     const signature = digest({
       project: args.project ?? null,
       name,
       type: args.type ?? null,
+      append: args.append === true,
       grid: args.grid ?? null,
       layout: args.layout ?? null,
       nodes: args.nodes ?? [],
       texts: args.texts ?? [],
     })
     const previous = createMemo.get(flightKey)
-    if (args.force !== true && previous !== undefined && previous.signature === signature) {
+    // dryRun 只探路：既不复用「真的建过」的结论，也不写缓存。
+    if (!dryRun && args.force !== true && previous !== undefined && previous.signature === signature) {
       const ageSeconds = Math.round((Date.now() - previous.at) / 1000)
       if (ageSeconds < CREATE_IDEMPOTENT_MS / 1000) {
         return ok({
@@ -2871,14 +3014,30 @@ regTool(
     createInflight.set(flightKey, { startedAt: new Date().toISOString() })
     try {
       const result = await invokeWrite('page_create', { ...args, name })
-      if (result.isError !== true) {
+      // dryRun 不是「建成了」：不写幂等缓存、不自动占位（否则随后正式建页会被 unchanged 吞掉，
+      // 还会留下一个页根本没建出来的幽灵占位）。
+      if (result.isError !== true && !dryRun) {
         createMemo.set(flightKey, { signature, at: Date.now() })
         // 自动占位：两个会话同时画同一页时，后来者会被 claim 挡住。
+        // project 省略（用 EPLAN 当前项目）时先从 status 解析当前项目名；解析不到就跳过
+        // 自动占位 —— 不能因为台账没有 project 就报「占位失败」（C-7）。
+        let claimProject = typeof args.project === 'string' && args.project.trim() ? args.project.trim() : null
+        if (!claimProject) {
+          try {
+            const current = await callBridge('status', {}, { timeoutMs: 20000 })
+            const currentName = current?.currentProject?.name
+            claimProject = typeof currentName === 'string' && currentName.trim() ? currentName.trim() : null
+          } catch {
+            claimProject = null
+          }
+        }
         let claim = null
-        try {
-          claim = claimPage({ project: args.project, page: name, owner: ownerTag() })
-        } catch (error) {
-          claim = { claimed: false, code: error.code ?? 'UNKNOWN', message: error.message }
+        if (claimProject) {
+          try {
+            claim = claimPage({ project: claimProject, page: name, owner: ownerTag() })
+          } catch (error) {
+            claim = { claimed: false, code: error.code ?? 'UNKNOWN', message: error.message }
+          }
         }
         if (claim?.claimed === false) {
           // 页面已经建好，但占位失败：必须让模型知道，否则另一个会话会覆盖。
@@ -2970,12 +3129,15 @@ regTool(
       'relocate 挪对象 / relabel 改标识 / delete_placement 删对象——都只动一个对象，不要重建整页；\n' +
       'draw_graphics 只画普通图形（标注框、说明文字、表格），**不参与连接**，别用它补线；\n' +
       'box 画黑箱（变频器/PLC 那种框）：黄框 + 边缘连接点一次完成。\n' +
-      '参数形状：选对象用 select{objectId|deviceTag|index}（objectId 来自 page_inspect view="list"）；\n' +
+      '参数形状：选对象用 select{objectId|deviceTag|index}（objectId=list 的 rows[].id，index=rows[].i 0 基；relabel 用 index 时仅限 Function）；\n' +
       'relocate 写 at:[x,y] 或 offset:[dx,dy]；relabel 写 to:"-K2"；draw_graphics 写 draw:[{kind,from,to}]。',
     inputSchema: z.object({
       action: z
         .enum(['insert_symbol', 'set_properties', 'relocate', 'relabel', 'delete_placement', 'draw_graphics', 'box'])
-        .describe('插入 / 改属性 / 挪 / 改名 / 删 / 画图形 / 画黑箱'),
+        .optional()
+        // 批量（ops）时每一步自己带 action，顶层不用写；单步时必填（handler 里校验）。
+        // 以前这里是必填 enum，导致文档推荐的「只给 ops」批量写法直接被 zod 挡回。
+        .describe('单步时必填：插入 / 改属性 / 挪 / 改名 / 删 / 画图形 / 画黑箱；批量（ops）时省略，各步自带 action'),
       project,
       page: z.string().optional().describe('目标页名（四个 action 都要）'),
       dryRun: z.boolean().optional().describe('只校验并返回将做什么，不写入'),
@@ -3005,7 +3167,7 @@ regTool(
             .int()
             .min(0)
             .optional()
-            .describe('按 AllPlacements 下标（无名字的文字/图形）'),
+            .describe('AllPlacements 的 0 基下标（list 的 rows[].i；适合无名字的文字/图形）；set_properties / relocate / relabel / delete_placement 都支持（relabel 仅限 Function）'),
         })
         .optional()
         .describe('定位条件，至少给一项（也可落在 page / project 上）'),
@@ -3152,7 +3314,13 @@ async function runPageEditBatch(rawArgs) {
 /** 批量结果里每步只留一句能核对的摘要，别把 8 份完整返回全塞回上下文。 */
 function summarizeEdit(payload) {
   if (!payload || typeof payload !== 'object') return null
-  const keep = ['ok', 'page', 'op', 'symbol', 'library', 'variant', 'deviceTag', 'at', 'from', 'to', 'inserted', 'connections', 'objects']
+  // 2026 审计 C-17.11：以前只留 insert 类字段，relocate/relabel/delete 批量步骤的关键确认
+  // （moved / renamed / deleted）全被丢掉，模型只能看到「没报错」。把写操作的确认字段补全。
+  const keep = [
+    'ok', 'page', 'op', 'action', 'type', 'objectId', 'symbol', 'library', 'variant', 'deviceTag', 'at', 'from', 'to',
+    'inserted', 'connections', 'objects', 'moved', 'renamed', 'deleted', 'rect', 'pins', 'created', 'wouldCreate',
+    'wouldPlace', 'wouldWrite', 'wouldInsert', 'dryRun', 'texts', 'requestedCount', 'boundingBox', 'note',
+  ]
   const out = {}
   for (const key of keep) {
     if (payload[key] !== undefined) out[key] = payload[key]
@@ -3160,14 +3328,26 @@ function summarizeEdit(payload) {
   return Object.keys(out).length > 0 ? out : null
 }
 
+/** 真正会写 EPLAN 的 page_edit action（set_properties 只有带 set 时才算写）。 */
+const PAGE_EDIT_WRITE_ACTIONS = new Set(['insert_symbol', 'relocate', 'relabel', 'delete_placement', 'draw_graphics', 'box'])
+
 async function runPageEditOnce(rawArgs) {
     // 先把同义写法收敛（draw/items/rects、type/kind、to/at…），再走后面的分支。
     const args = normalizeEditArgs(rawArgs)
+    if (!args.action) {
+      throw fail('BAD_ARGUMENT', 'page_edit 需要 action（单步）或 ops 数组（批量）。', '单步：{action:"set_properties",...}；批量：{page,project,ops:[{action:"relocate",...},…]}。')
+    }
     // 写操作前先过占用门：同一页正被另一个会话改时直接挡回去。
     // dryRun 只探路不写，不该被别人的占位挡住。
+    // 2026 审计 C-17.10：只读的 set_properties{get} 与非写 action 不走门 —— 不占位、
+    // 不续期、也不被别人的占位挡住（读别人的页不需要抢锁）。
+    const hasSet = args.set && typeof args.set === 'object' && Object.keys(args.set).length > 0
+    const isWrite = PAGE_EDIT_WRITE_ACTIONS.has(args.action) || (args.action === 'set_properties' && hasSet)
     let guard = null
-    if (args.dryRun !== true && args.page) {
+    if (args.dryRun !== true && args.page && isWrite) {
       guard = claimGuard(args.project, args.page, { force: args.force === true })
+      // 这一页的内容要变了：之前 page_create 的幂等缓存立刻作废（C-6）。
+      invalidateCreateMemo(args.page, args.project ?? undefined)
     }
     const guardNote = () => (guard?.tookOverFrom ? { claim: { tookOverFrom: guard.tookOverFrom } } : null)
 
@@ -3202,13 +3382,16 @@ async function runPageEditOnce(rawArgs) {
           page: args.page,
           deviceTag: args.select?.deviceTag ?? args.deviceTag,
           objectId: args.select?.objectId ?? args.objectId,
+          // 2026 审计 C-17.2/C-2：index（AllPlacements 0 基下标）以前没传给宿主。
+          // 宿主现在按 objectId > index > deviceTag 精确定位；这里原样透传。
+          index: args.select?.index ?? args.index,
           project: args.project,
         }
-        if (!selector.page && !selector.deviceTag && !selector.objectId && !selector.project) {
+        if (!selector.page && !selector.deviceTag && !selector.objectId && selector.index === undefined && !selector.project) {
           throw fail(
             'BAD_ARGUMENT',
             'set_properties 没有定位条件。',
-            'select 里给 objectId 或 deviceTag，或给 page / project。',
+            'select 里给 objectId / index / deviceTag，或给 page / project。',
           )
         }
         return withNote(
@@ -3346,14 +3529,40 @@ regTool(
     }),
   },
   async (args) => {
-    if (args.dryRun !== true && args.page) claimGuard(args.project, args.page, { force: args.force === true })
+    const writing = args.dryRun !== true && Boolean(args.page)
+    // 记下 claimGuard 之前的占位：删页失败时原样还原（C-17.9：以前对不存在的页也会
+    // 留下一个 20 分钟的幽灵占位，同名页之后新建时可能被自己的旧占位挡住）。
+    let prior = null
+    let hadPrior = false
+    if (writing && args.project) {
+      try {
+        const locks = readLocks(args.project)
+        hadPrior = Object.prototype.hasOwnProperty.call(locks.pages, args.page)
+        prior = locks.pages[args.page]
+      } catch {
+        hadPrior = false
+      }
+      claimGuard(args.project, args.page, { force: args.force === true })
+    }
     const result = await invoke('page_delete', args)
-    // 页没了，占位也没有意义：顺手释放，别让一个已删除的页名占着锁。
-    if (result.isError !== true && args.dryRun !== true && args.page) {
+    if (result.isError !== true && writing) {
+      // 页没了，占位也没有意义：顺手释放，别让一个已删除的页名占着锁。
       try {
         releasePage({ project: args.project, page: args.page })
       } catch {
         // 没有台账文件也无所谓，删除已经成功了。
+      }
+      // 页真的被删了：page_create 的幂等缓存必须作废，否则同定义重建会回 unchanged（C-6）。
+      invalidateCreateMemo(args.page, args.project ?? undefined)
+    } else if (writing && args.project) {
+      try {
+        const locks = readLocks(args.project)
+        const pages = { ...locks.pages }
+        if (hadPrior) pages[args.page] = prior
+        else delete pages[args.page]
+        writeLocks(args.project, pages)
+      } catch {
+        // 还原失败也不该盖住真正的删除错误；错误结果照常返回。
       }
     }
     return result
@@ -3377,7 +3586,7 @@ regTool(
     description:
       '看一页。format=image 出渲染图（与窗口是否可见无关），文字部分只回页名/图路径/计数；format=both 结构+图一起给。\n' +
       'structure 配 view 三档：summary（默认，计数/坐标范围/设备标识/几何问题，约 1~3 KB）、\n' +
-      'list（一行一对象带坐标）、full（含引脚相对坐标，最全）。\n' +
+      'list（一行一对象带坐标与 rows[].i 下标，可当 select.index）、full（含引脚绝对坐标，最全）。\n' +
       '返回形状永远是同一套字段（rows / count / problems）；内容没变时只多一个 repeat:true 的提示，不会换成别的形状。problems 每条都带 fix。',
     inputSchema: z.object({
       format: z.enum(['structure', 'image', 'both']).describe('要结构、要图，还是都要'),
@@ -3386,7 +3595,7 @@ regTool(
       view: z
         .enum(['summary', 'list', 'full'])
         .optional()
-        .describe('structure 的详细程度，默认 summary。要知道坐标用 list，要引脚相对坐标用 full'),
+        .describe('structure 的详细程度，默认 summary。要知道坐标用 list，要引脚绝对坐标用 full'),
       only: z
         .array(z.enum(['Function', 'InterruptionPoint', 'Text', 'Rectangle']))
         .optional()
@@ -3469,10 +3678,52 @@ regTool(
         detail: args.detail,
         view: args.view,
       })
+      const imageBlocks = shot.content.filter((block) => block.type !== 'text')
+      // 2026 审计 C-8：以前把 shot 的 text 块（错误信息就在里面）直接 filter 掉，
+      // isError 也不透传 → look 失败时模型只拿到结构，完全不知道没出图。
+      // 现在：look 失败、或要求出图却没拿到图 → 显式 renderError + isError:true，
+      // 结构照样保留在 text 里（部分失败，不是假装成功）。
+      let renderError = null
+      if (shot.isError === true) {
+        let detail = null
+        try {
+          detail = JSON.parse(shot.content.find((block) => block.type === 'text')?.text ?? '')
+        } catch {
+          detail = null
+        }
+        renderError = {
+          code: detail?.code ?? 'LOOK_FAILED',
+          message: detail?.message ?? detail?.error ?? '渲染这一页失败（look 没返回图）。',
+          ...(detail?.detail ? { detail: detail.detail } : {}),
+        }
+      } else if ((renderOpts.image ?? args.image) !== false && imageBlocks.length === 0) {
+        renderError = {
+          code: 'LOOK_NO_IMAGE',
+          message: 'look 报成功，但没有返回任何图片块（没拿到 PNG）。',
+        }
+      }
+      if (renderError) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                ...structure,
+                renderError,
+                hint:
+                  `页面结构读到了，但这一次 format="both" 的渲染失败了（${renderError.code}: ${renderError.message}）。` +
+                  '这不是「结构+图」都成功；修好之后重新 page_inspect（format:"both" 或 format:"image"），别声称已经看过图。',
+              }),
+            },
+            ...imageBlocks,
+          ],
+        }
+      }
       return {
         content: [
           { type: 'text', text: JSON.stringify(structure) },
-          ...shot.content.filter((block) => block.type !== 'text'),
+          ...imageBlocks,
         ],
       }
     }
@@ -3490,8 +3741,9 @@ regTool(
     description:
       '检查一页画得规不规范，并给出**能不能交付**的结论。EPLAN 不会因为画错而报错，所以交付前必须跑一次。\n' +
       'verdict 为 "pass" 才能交；"warn" 只有可读性问题（标签压字、设备标识重复）；"fail" 有硬伤，必须改。\n' +
-      '检查两部分：EPLAN 自己的（手绘假导线、设备标识重复、不在栅格、孤立引脚、共用连接点）' +
-      '和几何的（符号本体重叠、文字压符号、超图框）。两条都过才算过。\n' +
+      '检查两部分：EPLAN 自检（假导线、设备标识重复、不在栅格）和几何（同变体符号叠放 duplicate_symbol、' +
+      '不同符号引脚共点 shared_pin_point、本体重叠、文字压符号、超图框、偏栅格）。两条都过才算过。\n' +
+      'check 失败或页结构读不到 → verdict 一律 fail，errors 写明「校验未能执行」，绝不给 pass；不查「孤立引脚」；expectDevices 仅在读到结构时核对。\n' +
       'appearance 是版面看相：按邻近关系分组，量组间空隙、同列间距、四边余量，' +
       '用户说「散 / 挤 / 丑 / 聚拢一点 / 线修长一点」时照它的 issues 改，不要整页重画（它不进 verdict）。',
     inputSchema: z.object({
@@ -3518,15 +3770,26 @@ regTool(
     let hostError = null
     try {
       host = await callBridge('check', { project: args.project, page: args.page, grid })
+      if (host === null || typeof host !== 'object') {
+        host = null
+        hostError = { code: 'BAD_CHECK_RESULT', message: 'check 没有返回可用的检查结果。' }
+      }
     } catch (error) {
+      host = null
       hostError = { code: error.code ?? 'UNKNOWN', message: error.message }
     }
 
     let raw = null
+    let inspectError = null
     try {
       raw = await callBridge('inspect', { project: args.project, page: args.page, limit: 500 })
-    } catch {
+      if (raw === null || typeof raw !== 'object') {
+        raw = null
+        inspectError = { code: 'BAD_INSPECT_RESULT', message: 'inspect 没有返回可用的页面结构。' }
+      }
+    } catch (error) {
       raw = null
+      inspectError = { code: error.code ?? 'UNKNOWN', message: error.message }
     }
 
     // 页面尺寸：先看缓存（brief / list_pages 会顺手填），没有再问一次。
@@ -3550,10 +3813,12 @@ regTool(
     }
 
     // 宿主已经查过的项，几何层不再重复报一遍：同一件事说三遍只会稀释注意力。
+    // 2026 审计 C-9：只压制 off_grid（宿主真的把它写进 problems）。以前用 sharedPinPoints
+    // 压制 shared_pin_point、用 duplicateTags 压制 duplicate_symbol 都是错的：前者宿主只写
+    // summary 不产出任何问题文本，后者是「设备标识重复」而不是「同变体符号叠放」——
+    // 结果两个关键电气问题被静默吞掉。现在都交给几何层自己报。
     const hostCovers = new Set()
     if ((host?.offGridSample ?? []).length > 0) hostCovers.add('off_grid')
-    if ((host?.summary?.sharedPinPoints ?? 0) > 0) hostCovers.add('shared_pin_point')
-    if ((host?.duplicateTags ?? []).length > 0) hostCovers.add('duplicate_symbol')
 
     const geometry =
       raw === null
@@ -3573,31 +3838,52 @@ regTool(
     let intent = null
     if (Array.isArray(args.expectDevices) && args.expectDevices.length > 0) {
       const expected = [...new Set(args.expectDevices.map((tag) => String(tag).trim()).filter(Boolean))]
-      // 器件名在 EPLAN 里带结构前缀（=+-F11），设备标识部分从第一个 "-" 开始。
-      const tags = []
-      for (const fn of raw?.functions ?? []) {
-        const name = typeof fn?.name === 'string' ? fn.name : ''
-        const cut = name.indexOf('-')
-        if (cut >= 0) tags.push(name.slice(cut))
-      }
-      const unique = [...new Set(tags)]
-      const matched = new Set()
-      for (const tag of unique) {
-        for (const want of expected) {
-          if (tag === want || tag.startsWith(`${want}:`)) matched.add(want)
+      if (raw === null) {
+        // 读不到结构 ≠ 器件缺失（C-1 / C-17.12）：只说明清单没核对，不要把 expected 全报成「没找到」。
+        intent = {
+          expected: expected.length,
+          found: null,
+          missing: [],
+          extraCount: 0,
+          extraSample: [],
+          skipped: '读不到页面结构，器件清单没核对（不代表器件缺失）',
         }
+      } else {
+        // 器件名在 EPLAN 里带结构前缀（=+-F11），设备标识部分从第一个 "-" 开始。
+        const tags = []
+        for (const fn of raw?.functions ?? []) {
+          const name = typeof fn?.name === 'string' ? fn.name : ''
+          const cut = name.indexOf('-')
+          if (cut >= 0) tags.push(name.slice(cut))
+        }
+        const unique = [...new Set(tags)]
+        const matched = new Set()
+        for (const tag of unique) {
+          for (const want of expected) {
+            if (tag === want || tag.startsWith(`${want}:`)) matched.add(want)
+          }
+        }
+        const missing = expected.filter((want) => !matched.has(want))
+        const extra = unique.filter((tag) => !expected.some((want) => tag === want || tag.startsWith(`${want}:`)))
+        intent = {
+          expected: expected.length,
+          found: matched.size,
+          missing,
+          extraCount: extra.length,
+          extraSample: extra.slice(0, 8),
+        }
+        if (missing.length > 0) errors.push(`意图清单里的器件没找到：${missing.join('、')}`)
       }
-      const missing = expected.filter((want) => !matched.has(want))
-      const extra = unique.filter((tag) => !expected.some((want) => tag === want || tag.startsWith(`${want}:`)))
-      intent = {
-        expected: expected.length,
-        found: matched.size,
-        missing,
-        extraCount: extra.length,
-        extraSample: extra.slice(0, 8),
-        ...(raw === null ? { skipped: '读不到页面结构，器件清单没核对' } : {}),
-      }
-      if (missing.length > 0) errors.push(`意图清单里的器件没找到：${missing.join('、')}`)
+    }
+
+    // 2026 审计 C-1（Critical）：校验没真正执行时绝不能给 pass。以前的结论只看
+    // errors/warnings 是否为空：check 与 inspect 都失败时两者都是 []，于是返回
+    // verdict:"pass" + 「可以交付」。现在把「没跑成」写成 errors 的第一条并强制 fail。
+    const incomplete = []
+    if (hostError) incomplete.push(`EPLAN 自检（check）失败：${hostError.code}: ${hostError.message}`)
+    if (raw === null) incomplete.push(`页面结构（inspect）读不到${inspectError ? `：${inspectError.code}: ${inspectError.message}` : ''}，几何检查没跑`)
+    if (incomplete.length > 0) {
+      errors.unshift(`校验未能执行：${incomplete.join('；')}。这次结论不代表页面合格，先修好连接/对话框/宿主再重新 validate。`)
     }
 
     const verdict = errors.length > 0 ? 'fail' : warnings.length > 0 ? 'warn' : 'pass'
@@ -3639,13 +3925,17 @@ regTool(
       ...(host?.offGridSample?.length ? { offGridSample: host.offGridSample.slice(0, 8) } : {}),
       ...(host?.duplicateTags?.length ? { duplicateTags: host.duplicateTags } : {}),
       ...(hostError ? { hostError } : {}),
+      ...(inspectError ? { inspectError } : {}),
+      ...(incomplete.length > 0 ? { validationIncomplete: true } : {}),
       ...(raw === null ? { geometrySkipped: '读不到页面结构，几何检查没跑' } : {}),
       hint:
-        verdict === 'pass'
-          ? '可以交付。交付前再出一张图核对一眼。'
-          : verdict === 'warn'
-            ? '能交付，但上面 warnings 里每条都值得看一眼：能改就改，改不了就在汇报里说明。'
-            : '先修 errors，每条的括号里就是改法；修完重新 validate 一次。',
+        incomplete.length > 0
+          ? '这次校验没跑完（见 errors 第一条）：先恢复 EPLAN/bridge 连接或关掉对话框，再重新 validate；不要交付，也不要把「没报错」当成合格。'
+          : verdict === 'pass'
+            ? '可以交付。交付前再出一张图核对一眼。'
+            : verdict === 'warn'
+              ? '能交付，但上面 warnings 里每条都值得看一眼：能改就改，改不了就在汇报里说明。'
+              : '先修 errors，每条的括号里就是改法；修完重新 validate 一次。',
     })
   },
 )
@@ -3776,6 +4066,7 @@ regTool(
       '按 operation_id 撤回一次写操作。能撤的只有：**建页**（删掉这次建的那页）、**插元件**（删掉这个对象）。' +
       '删页、画图元、改属性**撤不了** —— 删页之前没留快照，画图和改属性没有可靠的反向操作。' +
       '这几类会返回 undone:false 和原因，不会假装成功。' +
+      '回退按对象标识精确定位：旧记录没有标识时返回 ROLLBACK_TARGET_UNSAFE（宁可不删，也不误删同名对象）。' +
       '已经撤过的再撤会返回 alreadyUndone:true 但什么都不做。' +
       '**EPLAN API 的改动不进 GUI 撤销栈**，Ctrl+Z 对它们无效，这是唯一的退路。',
     inputSchema: z.object({
@@ -3884,5 +4175,40 @@ process.on('SIGINT', () => {
 
 const transport = new StdioServerTransport()
 await server.connect(transport)
+
+// 2026 审计 C-14：MCP 客户端断开（stdin EOF / transport close）或收到 SIGTERM 时，
+// 以前 server 不退出：常驻 bridge 子进程握着事件循环句柄，node + EplanBridge 一起悬挂，
+// 还占着全局 IPC 互斥量。现在所有退出路径都先 stopBridge，再退出。
+let shuttingDown = false
+function shutdown(reason, code = 0) {
+  if (shuttingDown) return
+  shuttingDown = true
+  stopBridge(reason)
+  try {
+    transport?.close?.()
+  } catch {
+    // transport 可能已经关了；清理 bridge 才是重点。
+  }
+  process.exit(code)
+}
+
+process.on('SIGTERM', () => shutdown('收到 SIGTERM'))
+process.stdin.on('end', () => shutdown('stdin 已关闭（客户端断开）'))
+process.stdin.on('close', () => shutdown('stdin 已关闭（客户端断开）'))
+try {
+  // server.connect() 已经把 transport.onclose 包了一层（清协议状态）；链上它，别覆盖掉。
+  const previousOnClose = transport.onclose
+  transport.onclose = () => {
+    try {
+      previousOnClose?.()
+    } catch {
+      // 协议层清理失败也要把 bridge 收掉。
+    }
+    shutdown('stdio transport 关闭')
+  }
+} catch {
+  // 旧版 SDK 的 transport 可能不允许设置 onclose；stdin 的 end/close 仍然兜底。
+}
+
 process.stderr.write(`[eplan-mcp] 已启动，桥接器: ${config.bridgeExe}\n`)
 

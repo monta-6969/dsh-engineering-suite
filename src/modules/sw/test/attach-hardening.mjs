@@ -87,11 +87,16 @@ function tempRoot() {
     /SwHost\.NoAttach/.test(ops) && /"attachFree",\s*attachFree/.test(ops))
 
   // 潜在越界：EnsureDocument 必须在 LockFree 判断之后，否则带 document 的
-  // status 会在用户实例上 ActivateDoc3。
-  const lockFreeTest = ops.indexOf('Array.IndexOf(LockFree, op) < 0)\n                    {')
+  // status 会在用户实例上 ActivateDoc3。2026-12-18：attachAllowed 块把这段
+  // 代码多缩进了一层，旧断言写死 20 空格缩进 → indexOf 找不到而误红；改用
+  // 空白不敏感的匹配，并保留「唯一调用点 + 位于守卫之后」的语义断言。
+  const lockFreeGuard = ops.search(/if \(Array\.IndexOf\(LockFree, op\) < 0\)\s*\{/)
   const ensureIndex = ops.indexOf('EnsureDocument(h.App, req);')
+  const ensureCalls = ops.match(/EnsureDocument\(h\.App, req\);/g) ?? []
   check('Operations.cs：EnsureDocument 在 LockFree 判断之后（不再切只读请求的文档）',
-    lockFreeTest >= 0 && ensureIndex > lockFreeTest, { lockFreeTest, ensureIndex })
+    lockFreeGuard >= 0 && ensureIndex > lockFreeGuard
+      && ensureIndex - lockFreeGuard < 200 && ensureCalls.length === 1,
+    { lockFreeGuard, ensureIndex, ensureCalls: ensureCalls.length })
 }
 
 // ================================================= D. broker 侧源码断言
@@ -183,21 +188,42 @@ if (!exe) {
 } else {
   console.log(`      using ${exe}`)
 
-  // B1：未绑定 + 逃生阀未设置 → 必须拒绝，且不许产生 ATTACHED_BY_ACTIVE_OBJECT。
+  // B1：未绑定 + 逃生阀未设置 → 必须 fail-closed，且不许产生 ATTACHED_BY_ACTIVE_OBJECT。
+  //
+  // 2026-12-18：LockFree 名单（status/ping/version/diagnose/interopIndex/kinds/
+  // addins/instances/list）现在真的不 attach，status 因此和 --no-attach 一样
+  // 「降级成 ready:false + attachError」而不是抛错（Operations.cs:74-78、B3 已
+  // 明确这是 status 的设计）。旧的 B1 却要求 status 返回 ok:false + error；这是
+  // 两条互相矛盾的契约，B1 为陈旧断言。真实「拒绝」语义仍由需要 COM 的 op
+  // （inspect）验证：未绑定 worker 必须 ok:false + INSTANCE_NOT_BOUND + 不 attach。
   {
     const dataRoot = tempRoot()
     const run = runBridge(['--worker'], { id: 1, op: 'status' }, {}, dataRoot)
-    check('B1 未绑定 worker：返回 ok:false', run.response?.ok === false, run.response)
-    check('B1 未绑定 worker：error.code === INSTANCE_NOT_BOUND',
-      run.response?.error?.code === 'INSTANCE_NOT_BOUND', run.response?.error?.code)
-    check('B1 未绑定 worker：detail 说明 attachMode=unbound 且给出下一步',
-      run.response?.error?.detail?.attachMode === 'unbound'
-        && /--instance/.test(String(run.response?.error?.detail?.hint ?? '')), run.response?.error?.detail)
-    check('B1 未绑定 worker：attachedPid 为 null（没有连上任何实例）',
-      run.response?.error?.detail?.attachedPid === null, run.response?.error?.detail?.attachedPid)
+    check('B1 未绑定 worker status：不 attach，降级 ready:false + attachError=INSTANCE_NOT_BOUND',
+      run.response?.ok === true && run.response?.ready === false
+        && run.response?.attachError === 'INSTANCE_NOT_BOUND'
+        && run.response?.processId === 0,
+      { ok: run.response?.ok, ready: run.response?.ready, attachError: run.response?.attachError, processId: run.response?.processId })
+    check('B1 未绑定 worker status：不走 error 通道（与 B3 --no-attach 同口径）',
+      run.response?.error === undefined, run.response?.error)
     const logs = logLines(dataRoot)
-    check('B1 未绑定 worker：没有产生 ATTACHED_BY_ACTIVE_OBJECT（核心回归）',
+    check('B1 未绑定 worker status：没有产生 ATTACHED_BY_ACTIVE_OBJECT（核心回归）',
       !logs.some((line) => line.includes('ATTACHED_BY_ACTIVE_OBJECT')), logs.length)
+
+    // B1b：硬拒绝 —— 需要 COM 的 op 必须抛 INSTANCE_NOT_BOUND，detail 带齐证据。
+    const rejected = runBridge(['--worker'], { id: 11, op: 'inspect', target: 'model' }, {}, dataRoot)
+    check('B1b 未绑定 worker 的 COM op：ok:false 且 error.code === INSTANCE_NOT_BOUND',
+      rejected.response?.ok === false && rejected.response?.error?.code === 'INSTANCE_NOT_BOUND',
+      { ok: rejected.response?.ok, code: rejected.response?.error?.code })
+    check('B1b 未绑定 worker 的 COM op：detail 说明 attachMode=unbound 且给出下一步',
+      rejected.response?.error?.detail?.attachMode === 'unbound'
+        && /--instance/.test(String(rejected.response?.error?.detail?.hint ?? '')),
+      rejected.response?.error?.detail)
+    check('B1b 未绑定 worker 的 COM op：attachedPid 为 null（没有连上任何实例）',
+      rejected.response?.error?.detail?.attachedPid === null,
+      rejected.response?.error?.detail?.attachedPid)
+    check('B1b 未绑定 worker 的 COM op：没有产生 ATTACHED_BY_ACTIVE_OBJECT（核心回归）',
+      !logLines(dataRoot).some((line) => line.includes('ATTACHED_BY_ACTIVE_OBJECT')))
   }
 
   // B2：--no-attach → 只读枚举必须成功，activePid 为 null，且同样不 attach。
@@ -249,13 +275,30 @@ if (!exe) {
 
   // B5：--instance 指向一个不存在的 pid → 走 ROT 精确绑定并失败，
   //     证明绑定路径没有回退到 GetActiveObject。
+  //
+  // 2026-12-18：status 是 LockFree（不 attach），AttachBound 的 INSTANCE_GONE
+  // 被 Status() 捕获后同样降级成 attachError —— 旧断言要求 ok:false + error
+  // 是陈旧口径。降级响应不仅要看 attachError，还要看 processId=0（没有落到
+  // 任何前台实例）；另用 inspect 断言硬拒绝码仍是 INSTANCE_GONE。
   {
     const dataRoot = tempRoot()
     const run = runBridge(['--instance', '999999'], { id: 5, op: 'status' }, {}, dataRoot)
-    const code = run.response?.error?.code
-    check('B5 --instance 不存在的 pid：失败码是 ROT 类而不是去跟随前台',
-      run.response?.ok === false && ['INSTANCE_GONE', 'INSTANCE_NOT_IN_ROT'].includes(code), code)
+    check('B5 --instance 不存在的 pid status：降级 ready:false + attachError 是 ROT 类',
+      run.response?.ok === true && run.response?.ready === false
+        && run.response?.processId === 0
+        && ['INSTANCE_GONE', 'INSTANCE_NOT_IN_ROT'].includes(run.response?.attachError),
+      { ok: run.response?.ok, ready: run.response?.ready, attachError: run.response?.attachError, processId: run.response?.processId })
+    check('B5 --instance 不存在：没有 error 通道（status 降级，不是硬失败）',
+      run.response?.error === undefined, run.response?.error)
     check('B5 --instance 不存在：仍然没有 ATTACHED_BY_ACTIVE_OBJECT',
+      !logLines(dataRoot).some((line) => line.includes('ATTACHED_BY_ACTIVE_OBJECT')))
+
+    const rejected = runBridge(['--instance', '999999'], { id: 55, op: 'inspect', target: 'model' }, {}, dataRoot)
+    check('B5b --instance 不存在的 pid COM op：ok:false 且 error.code 是 ROT 类（不是跟随前台）',
+      rejected.response?.ok === false
+        && ['INSTANCE_GONE', 'INSTANCE_NOT_IN_ROT'].includes(rejected.response?.error?.code),
+      { ok: rejected.response?.ok, code: rejected.response?.error?.code })
+    check('B5b --instance 不存在：COM op 同样没有 ATTACHED_BY_ACTIVE_OBJECT',
       !logLines(dataRoot).some((line) => line.includes('ATTACHED_BY_ACTIVE_OBJECT')))
   }
 }

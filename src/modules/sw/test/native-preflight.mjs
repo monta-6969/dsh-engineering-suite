@@ -273,7 +273,13 @@ try {
   const captureTool = before.tools.find((tool) => tool.name === 'capture')
   check('capture 描述点明 section 不是真剖视', (captureTool?.description ?? '').includes('SECTION_UNSUPPORTED'), captureTool?.description)
   const deliverTool = before.tools.find((tool) => tool.name === 'deliver')
-  check('deliver 描述点明回读字节/时间戳', (deliverTool?.description ?? '').includes('mtimeMs'), deliverTool?.description)
+  // 2.0 的 deliver 描述不再写旧字段名 mtimeMs，改为「回读实际落盘结果」并列出
+  // 返回的 path/mtime/bytes/自检；语义（必须回读落盘事实）仍在，断言对齐新文案。
+  {
+    const desc = deliverTool?.description ?? ''
+    check('deliver 描述点明回读落盘事实（字节/时间戳/自检）',
+      /回读/.test(desc) && /bytes/.test(desc) && /mtime/.test(desc) && /自检/.test(desc), deliverTool?.description)
+  }
 } catch (error) {
   failures.push({ name: 'harness', detail: error?.message ?? String(error) })
 } finally {

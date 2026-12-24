@@ -69,6 +69,7 @@ writeFileSync(
     'using EplanMcpHost;',
     'internal static class Probe {',
     '  private static int Main(string[] args) {',
+    '    Console.OutputEncoding = System.Text.Encoding.UTF8;',
     '    if (args.Length == 0) return 2;',
     '    if (args[0] == "of") {',
     '      Console.WriteLine(SelectMatch.Of(int.Parse(args[1])).ToString());',

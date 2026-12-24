@@ -17,6 +17,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { localDataRoot } from './mesh.js';
+import { previewRoot } from '../../../sw-runner/live.js';
+import { randomUUID } from 'node:crypto';
 
 export const MAX_PROJECT_FILES = 400;
 export const MAX_PROJECT_BYTES = 1024 * 1024;
@@ -36,7 +38,7 @@ export function projectsDir() {
 }
 
 export function recentIndexPath() {
-  return path.join(localDataRoot(), 'recent.json');
+  return path.join(previewRoot(), 'recent.json');
 }
 
 export function isAbsoluteFsPath(value) {
@@ -170,7 +172,7 @@ export async function findDesignIdForPath(absPath) {
 export async function readRecentPaths() {
   let text;
   try {
-    text = await fs.readFile(recentIndexPath(), 'utf8');
+    text = await fs.readFile(recentIndexPath(), 'utf8').catch(() => fs.readFile(path.join(localDataRoot(), 'recent.json'), 'utf8'));
   } catch {
     return [];
   }
@@ -206,7 +208,11 @@ export async function rememberResolvedPath(absPath) {
     }
     const dir = path.dirname(recentIndexPath());
     await fs.mkdir(dir, { recursive: true });
-    await fs.writeFile(recentIndexPath(), `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+    const tmp = recentIndexPath() + '.' + randomUUID() + '.tmp';
+    try {
+      await fs.writeFile(tmp, JSON.stringify(next), 'utf8');
+      await fs.rename(tmp, recentIndexPath());
+    } finally { await fs.rm(tmp, { force:true }); }
   } catch {
     /* 索引只是加速手段，写失败不影响预览 */
   }

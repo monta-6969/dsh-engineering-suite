@@ -1,13 +1,14 @@
-// F1 / F2 / F3 的回归：门禁的 revision 口径、关系审计的落账版本、designId 不许猜。
+// 2.0.0 门禁的 revision 口径 / 关系审计落账版本 / designId 不许猜 —— 离线回归。
 //
-// 取证背景（四个会话里交付门 revision 口径错位：
-//   · review-gate 判 `audit.revision < state.revision`，但 `inspect action="relations"`
-//     落账不传 revision，只能回退成 live 里的旧值；而 state.revision 是 agent 级单调
-//     累加、换 designId 不清零 → 四个会话共撞 40 次 RELATIONS_INCOMPLETE，门禁提示
-//     「重新 inspect relations」实测只把审计挪一格（4→5、6→7→8），永远追不上 10/18/21。
-//   · `resolveDesignId` 回退进程级 lastDesignId → 跨会话串台（锁盖被建成 tee-pipe-v1）。
+// 2.0.0 把交付门改成「纯程序化证据门」：
+//   · **硬拦**只有两件：designId 必须显式给出；当前 revision 至少有一张自己的图。
+//   · verify / 关系审计是**非阻断提示**（WARN 到 logger），版本对不上时提示过期，
+//     但不 deny —— 旧版本 1.x 的「RELATIONS_INCOMPLETE 直接拒」已作废。
+//   · 关系审计落账必须带本设计自己的实时 revision（tools-observe 取 liveRevisionOf）；
+//     取不到可信 revision 就不落账并回 AUDIT_REVISION_UNKNOWN（宁缺勿假）。
+//   · resolveDesignId 只认显式值；缺 designId 报 DESIGN_ID_REQUIRED，不回退全局。
 //
-// 这里用假 ctx + 假 callBridge，不依赖 DSH、不依赖 SOLIDWORKS、不依赖 broker。
+// 这里用假 ctx + 假 live.json + 假 callBridge，不依赖 DSH / SOLIDWORKS / broker。
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -36,53 +37,45 @@ const image = join(dir, 'shot-01.png')
 writeFileSync(image, PNG_1x1)
 process.env.SW_MCP_DATA = mkdtempSync(join(tmpdir(), 'sw-gate-revision-data-'))
 
-// ── 与 test/review-gate.mjs 同款的最小 ctx 脚手架 ───────────────────────
-function makeContext({ structured = { verdict: 'passed', confidence: 0.9, differences: [] } } = {}) {
+// ── 最小 ctx 脚手架：logger.warn 收到「不阻断提示」；execute/pre-execute 走 waterfall ──
+function makeContext() {
   const handlers = new Map()
   const warnings = []
-  const subagents = {
-    calls: [],
-    async startActivation(spec) {
-      this.calls.push(spec)
-      return { childId: `c-${this.calls.length}`, result: Promise.resolve({ structured, stopReason: 'stop' }), dispose: async () => {} }
-    },
-  }
-  const attachments = { saveImage: async ({ name }) => `att://${name}` }
+  const infos = []
   const ctx = {
-    logger: { warn: (m) => warnings.push(m), info: () => {} },
+    logger: { warn: (m) => warnings.push(String(m)), info: (m) => infos.push(String(m)) },
     on(event, handler) {
       const list = handlers.get(event) ?? []
       list.push(handler)
       handlers.set(event, list)
       return () => {}
     },
-    get(service) {
-      if (service === 'subagents') return subagents
-      if (service === 'attachments') return attachments
-      return undefined
-    },
     async fire(event, payload, fallback) {
       const list = handlers.get(event) ?? []
       if (event === 'tools/execute' || event === 'tools/pre-execute') {
-        for (const handler of list) return handler(payload, fallback)
-        return fallback()
+        const run = async (index) => {
+          const handler = list[index]
+          if (handler === undefined) return fallback()
+          return handler(payload, () => run(index + 1))
+        }
+        return run(0)
       }
-      for (const handler of list) handler(payload)
+      for (const handler of list) await handler(payload)
       return undefined
     },
   }
-  return { ctx, warnings, subagents }
+  return { ctx, warnings, infos }
 }
 
-const deliver = (ctx, sid, args = {}) =>
-  ctx.fire('tools/pre-execute', execOf('mcp__sw__deliver', args, sid), async () => ({ kind: 'allow' }))
 const execOf = (name, args = {}, sid = 's1') => ({ name, arguments: args, agent: { id: sid, session: { id: sid } }, signal: undefined })
 const okEnvelope = (extra = {}) => ({ content: [{ type: 'text', text: JSON.stringify({ status: 'ok', ...extra }) }] })
+const deliver = (ctx, sid, args = {}) =>
+  ctx.fire('tools/pre-execute', execOf('mcp__sw__deliver', args, sid), async () => ({ kind: 'allow' }))
 let scenario = 0
 const newScenario = () => { scenario += 1; return `s${scenario}` }
 
-/** 造一条 live 记录：revision + 关系审计 + 一张「这一版」的图。 */
-function writeDesign({ designId, revision, auditRevision, image: imagePath = image, withAudit = true }) {
+/** 造一条 live 记录：revision + 关系审计 + 一张「这一版」的图（可选 verify）。 */
+function writeDesign({ designId, revision, auditRevision, image: imagePath = image, withAudit = true, verify = null }) {
   const dataDir = process.env.SW_MCP_DATA
   mkdirSync(join(dataDir, 'review'), { recursive: true })
   const file = join(dataDir, 'review', 'live.json')
@@ -106,93 +99,91 @@ function writeDesign({ designId, revision, auditRevision, image: imagePath = ima
         },
       }
       : {}),
+    ...(verify ? { verify } : {}),
   }
   writeFileSync(file, JSON.stringify(store, null, 2))
 }
 
-// ── F1：门禁提示给出实际差值，且一次 relations 审计就追平 ────────────────
+// ── 1) 2.0 语义：关系审计/verify 过期只是非阻断提示，证据（当前图）仍硬拦 ──────
 {
   const sid = newScenario()
-  const { ctx, subagents } = makeContext()
+  const { ctx, warnings } = makeContext()
   apply(ctx, {})
-  // 几何 revision 5，审计还是 4（改了几何没重读关系）
-  writeDesign({ designId: 'p1', revision: 5, auditRevision: 4 })
-  await ctx.fire('tools/execute', execOf('mcp__sw__model', { action: 'build', designId: 'p1' }, sid), async () => okEnvelope({ designId: 'p1' }))
-  const denied = await deliver(ctx, sid, { designId: 'p1' })
-  check('F1 审计落后一版 → 交付被拒', denied.kind === 'deny', denied.kind)
-  check('F1 拒绝理由给出实际差值（audit 4 / state 5 / 差 1）',
-    String(denied.reason).includes('audit.revision=4')
-      && String(denied.reason).includes('state.revision=5')
-      && String(denied.reason).includes('差 1'),
-    String(denied.reason).split('\n')[0].slice(0, 200))
-  // 措辞收窄过：旧提示「跑一次就够」与门禁「审计必须等于当前几何版本」直接矛盾
-  // —— 改完几何还只跑一次，版本必然追不上。现在要求的是「改过就重读一次」。
-  check('F1 拒绝理由说明「改过就要重读一次，重读一次就能追平」',
-    String(denied.reason).includes('改一次就要重读一次')
-      && String(denied.reason).includes('重读一次就能追平'))
-  check('F1 拒绝理由不再说「跑一次就够」（与门禁自相矛盾的那句）',
-    !String(denied.reason).includes('跑一次就够'))
-  check('F1 这三次失败之前不该 spawn 审查', subagents.calls.length === 0, subagents.calls.length)
+  // 几何 revision 5，审计还停在 4；verify 是 revision 4 量的 failed（旧版）。
+  writeDesign({
+    designId: 'p1', revision: 5, auditRevision: 4,
+    verify: { status: 'failed', checks: [{ name: '孔位', status: 'fail' }], unmeasured: [], revision: 4 },
+  })
+  const res = await deliver(ctx, sid, { designId: 'p1' })
+  check('2.0 门禁：关系审计落后一版不再 deny（放行）', res?.kind === 'allow', res)
+  const relationWarn = warnings.find((line) => line.includes('RELATIONS_INCOMPLETE'))
+  check('2.0 门禁：关系审计过期给 WARN，并带实际差值（audit 4 / 当前 5）',
+    relationWarn !== undefined && /revision 4/.test(relationWarn) && /revision 5/.test(relationWarn),
+    relationWarn)
+  const verifyWarn = warnings.find((line) => line.includes('VERIFY_'))
+  check('2.0 门禁：旧 revision 的 verify failed 给 VERIFY 提示但不阻断',
+    verifyWarn !== undefined && res?.kind === 'allow', verifyWarn)
+  check('2.0 提示明确写「不阻断」', warnings.some((line) => /不阻断/.test(line)), warnings[0])
 
-  // 服务侧按新口径落账：relations 审计带上本设计实时的 revision（5）
-  writeDesign({ designId: 'p1', revision: 5, auditRevision: 5 })
+  // 当前图缺失时才是硬拦：同一条设计把图去掉（新 revision 6）→ NO_CURRENT_VIEW
+  writeDesign({ designId: 'p1', revision: 6, auditRevision: 4, image: null })
+  const denied = await deliver(ctx, sid, { designId: 'p1' })
+  check('2.0 门禁：当前 revision 没有图 → NO_CURRENT_VIEW 硬拦', denied?.kind === 'deny' && /NO_CURRENT_VIEW/.test(String(denied.reason)), denied?.kind)
+  check('2.0 硬拦理由写的是新 revision（6）', /revision 6/.test(String(denied.reason)), String(denied.reason).slice(0, 120))
+
+  // 审计追平后不再有 RELATIONS_INCOMPLETE 提示（同一 state 从 live 同步新审计）
+  const before = warnings.length
+  writeDesign({ designId: 'p1', revision: 6, auditRevision: 6 })
   const allowed = await deliver(ctx, sid, { designId: 'p1' })
-  check('F1 审计 revision 追平后放行（第 1 次重读就够）', allowed.kind === 'allow', allowed)
-  check('F1 放行时确实送审了一次', subagents.calls.length === 1, subagents.calls.length)
+  check('2.0 审计追平后放行', allowed?.kind === 'allow', allowed)
+  check('2.0 审计追平后不再重复 RELATIONS_INCOMPLETE',
+    !warnings.slice(before).some((line) => line.includes('RELATIONS_INCOMPLETE')), warnings.slice(before))
 }
 
-// ── F1：换 designId 不继承旧设计的 revision（横跨两条设计的计数器）──────────
+// ── 2) 换 designId 不继承旧设计的 revision / 图 ─────────────────────────────
 {
   const sid = newScenario()
   const { ctx } = makeContext()
   apply(ctx, {})
-  // A 设计跑到 revision 21（旧实现里 state.revision 会留在 21）
   writeDesign({ designId: 'big-a', revision: 21, auditRevision: 21 })
-  await ctx.fire('tools/execute', execOf('mcp__sw__model', { action: 'build', designId: 'big-a' }, sid), async () => okEnvelope({ designId: 'big-a' }))
   const a = await deliver(ctx, sid, { designId: 'big-a' })
-  check('F1 第一条设计（21）能正常交付', a.kind === 'allow', a.kind)
+  check('第一条设计（revision 21，有图）能正常交付', a?.kind === 'allow', a?.kind)
 
-  // B 设计是新的：revision 0、审计 0。旧状态里 21 的残留必须不带过来。
-  writeDesign({ designId: 'small-b', revision: 0, auditRevision: 0 })
+  // B 设计是新的：revision 0、没图。旧状态里 21 的残留必须不带过来。
+  writeDesign({ designId: 'small-b', revision: 0, auditRevision: 0, image: null })
   const b = await deliver(ctx, sid, { designId: 'small-b' })
-  check('F1 换设计后新设计的 revision 从 0 起（不继承 21）',
-    !String(b.reason ?? '').includes('revision 21') && !String(b.reason ?? '').includes('state.revision=21'),
+  check('换设计后新设计的 revision 从 0 起（不继承 21）',
+    b?.kind === 'deny' && /revision 0/.test(String(b.reason)) && !/revision 21/.test(String(b.reason)),
     String(b.reason ?? '').slice(0, 160))
+  check('新设计没图 → NO_CURRENT_VIEW（不是旧设计的图/审计）', /NO_CURRENT_VIEW/.test(String(b?.reason)), b?.kind)
 }
 
-// ── F1(c)：hydrate 不再借「最近 30 分钟另一条设计」的图 ─────────────────
+// ── 3) hydrate 不借「别的设计」的图 ───────────────────────────────────────
 {
   const sid = newScenario()
-  const { ctx, subagents } = makeContext()
+  const { ctx } = makeContext()
   apply(ctx, {})
-  // 另一条设计刚收过图（30 分钟内、有 image），而本设计没有任何 live 记录。
   writeDesign({ designId: 'other-design', revision: 3, auditRevision: 3 })
   writeDesign({ designId: 'mine-empty', revision: 0, auditRevision: 0, image: null, withAudit: false })
   const gate = await deliver(ctx, sid, { designId: 'mine-empty' })
-  check('F1 没有自己的图时不会借别条设计的图（拒绝而不是送审）',
-    gate.kind === 'deny', gate.kind)
-  check('F1 拒绝理由指向「这一轮没有图」而不是审查差异',
-    /没有|图/.test(String(gate.reason ?? '')), String(gate.reason ?? '').slice(0, 160))
-  check('F1 借图路径删掉之后没有 spawn 审查', subagents.calls.length === 0, subagents.calls.length)
+  check('没有自己的图时不会借别条设计的图（NO_CURRENT_VIEW）', gate?.kind === 'deny' && /NO_CURRENT_VIEW/.test(String(gate.reason)), gate?.kind)
+  check('拒绝理由指向「还没有当前版本的模型截图」', /还没有当前版本的模型截图/.test(String(gate.reason ?? '')), String(gate.reason ?? '').slice(0, 120))
 }
 
-// ── F3：deliver 缺 designId 直接报 DESIGN_ID_REQUIRED（不再回退全局）─────────
+// ── 4) F3：deliver 缺 designId 直接报 DESIGN_ID_REQUIRED（不再回退全局）─────────
 {
   const sid = newScenario()
   const { ctx } = makeContext()
   apply(ctx, {})
-  // 先让本会话「见过」一个设计，再省略 designId 交付：旧实现会用 lastDesignId。
+  // 先让本会话在 live 里见过一个设计（但本会话没显式给过 designId）
   writeDesign({ designId: 'seen-before', revision: 2, auditRevision: 2 })
-  await ctx.fire('tools/execute', execOf('mcp__sw__model', { action: 'build', designId: 'seen-before' }, sid), async () => okEnvelope({ designId: 'seen-before' }))
-  // 换一个全新的会话：它没有见过任何 designId
-  const sid2 = newScenario()
-  const gate = await deliver(ctx, sid2, {})
-  check('F3 新会话省略 designId → DESIGN_ID_REQUIRED', String(gate.reason ?? '').includes('DESIGN_ID_REQUIRED'),
-    String(gate.reason ?? '').slice(0, 160))
-  check('F3 错误里不带别的会话的 designId', !String(gate.reason ?? '').includes('seen-before'))
+  const gate = await deliver(ctx, sid, {})
+  check('deliver 省略 designId → DESIGN_ID_REQUIRED', String(gate?.reason ?? '').includes('DESIGN_ID_REQUIRED'),
+    String(gate?.reason ?? '').slice(0, 160))
+  check('省略 designId 的错误里不带 live 里别的设计的 id', !String(gate?.reason ?? '').includes('seen-before'))
 }
 
-// ── F3（纯函数）：resolveDesignId 只认显式值；错误详情带候选 ───────────────
+// ── 5) F3（纯函数）：resolveDesignId 只认显式值；错误详情带候选 ───────────────
 {
   check('F3 resolveDesignId 只认显式值', resolveDesignId('abc') === 'abc', resolveDesignId('abc'))
   check('F3 resolveDesignId(undefined) → null（不再猜上一个）', resolveDesignId(undefined) === null)
@@ -204,8 +195,9 @@ function writeDesign({ designId, revision, auditRevision, image: imagePath = ima
   check('F3 错误文案说明「不会退回最近一次用过的设计」', /不会退回/.test(error.message))
 }
 
-// ── F2：inspect action=relations 落账必须带本设计实时的 revision ───────────
-// 用假的 callBridge 直接驱动 tools-observe 的 handler：不碰 SOLIDWORKS。
+// ── 6) F2：constraints action=relations 落账必须带本设计实时的 revision ──────
+// 2.0.0 里 relations 在 constraints 工具下；这里用假 callBridge 直接驱动 tools-observe
+// 的 handler（不碰 SOLIDWORKS）。deps 的 liveRevisionOf 给什么，审计就记什么版本。
 {
   const designId = 'p2-audit'
   bumpRevision({ dataDir: process.env.SW_MCP_DATA, designId })
@@ -216,14 +208,12 @@ function writeDesign({ designId, revision, auditRevision, image: imagePath = ima
   let captured = null
   let recorded = 0
   let tools = 0
-  // tools-observe 在注册时就把 deps 解构掉了，所以这里用可变闭包而不是替换 deps 字段。
   let liveRevision = 2
   const fakeServer = {
     registerTool(name, definition, handler) {
       if (name !== 'inspect') return
       tools += 1
-      const capturedHandler = handler
-      fakeServer.handler = capturedHandler
+      fakeServer.handler = handler
     },
   }
   const deps = {
@@ -267,7 +257,7 @@ function writeDesign({ designId, revision, auditRevision, image: imagePath = ima
   check('F2 摘要里也写明了这次没落账', /AUDIT_REVISION_UNKNOWN/.test(envelope2.summary ?? ''), envelope2.summary)
 }
 
-// ── F1 辅助：交付审批按 revision 失效（F4 的判据，顺带在这里钉住）──────────
+// ── 7) F4 的 revision 判据：交付审批按 revision 失效 ───────────────────────────
 {
   const dataDir = process.env.SW_MCP_DATA
   const designId = 'f4-approve'

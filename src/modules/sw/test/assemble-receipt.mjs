@@ -171,7 +171,7 @@ async function activateAssembly(ctx) {
 
 const assembleArgs = {
   components: [{ path: 'D:\\fake\\part-a.SLDPRT', x: 0, y: 0, z: 0, instanceName: 'drawer-left' }],
-  outputPath: 'D:\\fake\\drawer-asm.SLDASM',
+  outputPath: join(root, '原型', 'Z1-1A-原生', 'drawer-asm.SLDASM'),
 }
 
 // ── 1. 报告的原始形状：改名回执 renamed:false, saved:false ──────────────
@@ -246,7 +246,7 @@ const assembleArgs = {
     const result = await ctx.session.tool('assembly', {
       action: 'assemble',
       components: [{ path: 'D:\\fake\\part-b.SLDPRT', x: 0, y: 0, z: 0 }],
-      outputPath: 'D:\\fake\\plain-asm.SLDASM',
+      outputPath: join(root, '原型', 'Z1-1A-原生', 'plain-asm.SLDASM'),
     })
     const renames = readOps(ctx).filter((entry) => entry.op === 'componentRename')
     console.log(`  summary：${result.summary}`)

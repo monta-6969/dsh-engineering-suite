@@ -1,0 +1,80 @@
+{
+  "_comment": "宿主 InspectTool 输出形状快照（2026 审计 C-3 回归）：location / pins[].location / propertyPlacements[].at 全是页面绝对坐标，不是相对坐标。",
+  "page": "=AUDIT/1",
+  "pageType": "Schematic",
+  "placementTotal": 5,
+  "functionTotal": 3,
+  "placements": [
+    {
+      "type": "Function",
+      "objectId": "101",
+      "name": "-K1",
+      "symbolName": "FA3",
+      "variant": 0,
+      "location": [100, 200],
+      "pins": [
+        { "location": [100, 204], "direction": "Up", "index": 0 },
+        { "location": [100, 196], "direction": "Down", "index": 1 },
+        { "location": [108, 204], "direction": "Up", "index": 2 },
+        { "location": [108, 196], "direction": "Down", "index": 3 }
+      ],
+      "propertyPlacements": [
+        { "at": [112, 204], "text": "-K1" },
+        { "at": [112, 196], "text": "FA3" }
+      ]
+    },
+    {
+      "type": "Function",
+      "objectId": "102",
+      "name": "-K3",
+      "symbolName": "CO",
+      "variant": 0,
+      "location": [100, 204],
+      "pins": [
+        { "location": [100, 204], "direction": "Up", "index": 0 }
+      ],
+      "propertyPlacements": [
+        { "at": [104, 204], "text": "CO" }
+      ]
+    },
+    {
+      "type": "Function",
+      "objectId": "103",
+      "name": "-K2",
+      "symbolName": "TLRU",
+      "variant": 0,
+      "location": [160, 200],
+      "pins": [
+        { "location": [160, 204], "direction": "Up", "index": 0 },
+        { "location": [160, 196], "direction": "Down", "index": 1 },
+        { "location": [164, 204], "direction": "Left", "index": 2 },
+        { "location": [168, 196], "direction": "Down", "index": 3 }
+      ],
+      "propertyPlacements": [
+        { "at": [172, 204], "text": "-K2" },
+        { "at": [172, 196], "text": "TLRU" }
+      ]
+    },
+    {
+      "type": "InterruptionPoint",
+      "objectId": "104",
+      "name": "-S1:1",
+      "symbolName": "BP",
+      "variant": 1,
+      "location": [40, 260],
+      "pins": [
+        { "location": [40, 259], "direction": "Up", "index": 0 }
+      ]
+    },
+    {
+      "type": "Text",
+      "objectId": "105",
+      "location": [180, 250]
+    }
+  ],
+  "functions": [
+    { "name": "=+-K1" },
+    { "name": "=+-K2" },
+    { "name": "=+-K3" }
+  ]
+}

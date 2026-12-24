@@ -150,8 +150,6 @@ namespace SwMcp
             {
                 string name = GlobalName(kv.Key);
                 if (name == null) continue;
-                // 绑定尺寸时 SW 已经隐式把这个变量建出来了：再 Add2 一条同名变量会被拒，
-                // 而变量本身是对的，所以这里记「已存在」而不是制造一次假失败。
                 if (VariableExists(eq, name))
                 {
                     VariablesExisted++;
@@ -169,10 +167,8 @@ namespace SwMcp
             return written;
         }
 
-        /// <summary>SOLIDWORKS rejects dots in variable names, so the dotted design
-        /// parameter becomes a flattened variable name. The mapping is recorded in
-        /// the bindings so the JSON and the model stay connected.</summary>
-        static string GlobalName(string param)
+        // Keep the historical schema-to-SW spelling for existing models and edits.
+        internal static string GlobalName(string param)
         {
             if (string.IsNullOrEmpty(param)) return null;
             string name = param.Replace('.', '_').Replace('-', '_').Replace(' ', '_');
@@ -208,168 +204,50 @@ namespace SwMcp
             return true;
         }
 
-        /// <summary>请求过绑定、却一条都没落到 SOLIDWORKS 里。</summary>
-        public int RequestedBinds = 0;
-        /// <summary>方程式写不成时，靠直接改尺寸值落地的绑定数。</summary>
-        public int LiteralApplied = 0;
+        // One global may drive several dimensions. Bindings counts distinct
+        // parameters, while accepted/requested count individual equations.
+        public int RequestedBinds;
+        public int AcceptedBinds;
+        public int LiteralApplied;
 
-        /// <summary>
-        /// 请求过绑定，却一条都没绑上 —— 这一版根本没有变量驱动。
-        /// 长跑的实例会进入这种状态（方程式管理器拒写），只有重启才恢复；
-        /// 悄悄交一个静态件比在这里失败更糟。
-        /// </summary>
-        /// <summary>第一条写失败的绑定备注，给错误 detail 用。</summary>
-        /// <summary>未保存文档里 FullName 可能带 .Part 后缀而方程式管理器不认。</summary>
-        static string StripPartSuffix(string fullName)
-        {
-            if (fullName == null) return fullName;
-            int at = fullName.LastIndexOf('@');
-            if (at < 0) return fullName;
-            string doc = fullName.Substring(at + 1);
-            if (doc.EndsWith(".Part", StringComparison.OrdinalIgnoreCase))
-                return fullName.Substring(0, at + 1) + doc.Substring(0, doc.Length - 5);
-            return fullName;
-        }
-
-        public string FirstBindNote()
-        {
-            foreach (string note in _notes)
-                if (note != null && note.StartsWith("bind ", StringComparison.Ordinal)) return note;
-            return null;
-        }
-
-        public bool AllBindingsRejected()
-        {
-            return RequestedBinds > 0 && _bindings.Count == 0;
-        }
-
-        /// <summary>Binds an existing dimension to a global variable so the relation
-        /// lives in SOLIDWORKS, not only in our JSON. Add2 returns 2 on success.</summary>
         public bool BindDimension(IDimension dim, string paramName)
         {
             string global = GlobalName(paramName);
-            if (dim == null || global == null) return false;
-            if (_disableBindings) { _notes.Add("bindings disabled by request"); return false; }
-            RequestedBinds++;
-            // 参数驱动的兜底：本机 SW 拒绝写方程式时绑定不会生效，但参数值至少要真正
-            // 落到尺寸上 —— 否则「改参数重建」重建出来还是原值（又一次看起来成功）。
-            double paramValueMm;
-            if (_params.TryGetValue(paramName, out paramValueMm))
+            if (dim == null || global == null || _disableBindings) return false;
+            double value;
+            if (!_params.TryGetValue(paramName, out value)) return false;
+
+            // Preserve the native lookup for older clients. Editor checks the live
+            // equations before attempting to write a dimension directly.
+            _dimensionBindings[paramName] = dim.FullName;
+            _dimensionHandles[paramName] = dim;
+            if (BindDimensionToExpression(dim, paramName, "\"" + global + "\"")) return true;
+
+            try
             {
-                try
-                {
-                    dim.SystemValue = paramValueMm / 1000.0;
-                    LiteralApplied++;
-                    _dimensionBindings[paramName] = dim.FullName;
-                    _dimensionHandles[paramName] = dim;
-                    _notes.Add("bind " + paramName + " applied as literal value " + paramValueMm
-                        + " (equations unavailable; dimension is still native)");
-                }
-                catch (COMException) { }
+                dim.SystemValue = value / 1000.0;
+                LiteralApplied++;
+                _notes.Add("bind " + paramName + " applied as literal value " + value);
             }
-            IEquationMgr eq = (IEquationMgr)_doc.GetEquationMgr();
-            // 同一个「尺寸 = 变量」在不同状态下要用不同写法，实测过：
-            //   · 文档里还没有这个全局变量时，带引号的 "dim" = "var" 会让 SW 隐式建变量并成功；
-            //   · 变量已经存在时同样的写法返回 rc=-1，去掉变量侧的引号才成立。
-            // 所以不猜，按顺序试，第一个成功的记下来；四种都不成立才算真的绑不上。
-            string[] candidates = new string[]
-            {
-                "\"" + dim.FullName + "\" = \"" + global + "\"",
-                "\"" + dim.FullName + "\" = " + global,
-                "\"" + StripPartSuffix(dim.FullName) + "\" = \"" + global + "\"",
-                "\"" + StripPartSuffix(dim.FullName) + "\" = " + global,
-            };
-            int rc = -1;
-            string text = candidates[0];
-            int countBefore = eq.GetCount();
-            // index 也一起试：-1 是「追加」，0 是「插到最前」；有的实例只认其中一种。
-            int[] indices = new int[] { -1, 0, countBefore };
-            bool[] creates = new bool[] { true, false };
-            string cacheVersion = EquationCapability.VersionOf(_host);
-            string cacheKey = EquationCapability.KeyOf(dim.FullName);
-            if (EquationCapability.IsRejected(cacheVersion, cacheKey))
-            {
-                _notes.Add("bind " + paramName + " skipped: " + cacheVersion + " already rejected " + cacheKey
-                    + " in this process");
-                return false;
-            }
-            // 先试上次成功的那一组，通常一次 Add2 就够；失败说明缓存过期，回退全量探测。
-            string cachedStrategy;
-            if (EquationCapability.TryGet(cacheVersion, cacheKey, out cachedStrategy))
-            {
-                string[] cells = cachedStrategy.Split('|');
-                int ci, ii;
-                bool cc;
-                if (cells.Length == 3 && int.TryParse(cells[0], out ci) && int.TryParse(cells[1], out ii)
-                    && bool.TryParse(cells[2], out cc) && ci >= 0 && ci < candidates.Length)
-                {
-                    int cachedRc = -1;
-                    try { cachedRc = eq.Add2(ii, candidates[ci], cc); }
-                    catch (COMException) { cachedRc = -1; }
-                    if (cachedRc >= 0)
-                    {
-                        _bindings[paramName] = dim.FullName;
-                        _notes.Add("bind " + paramName + " used cached form " + candidates[ci]);
-                        return true;
-                    }
-                }
-            }
-            bool done = false;
-            int successCandidate = -1;
-            int successIndex = -1;
-            bool successCreate = false;
-            for (int ii = 0; ii < indices.Length && !done; ii++)
-            {
-                for (int cc = 0; cc < creates.Length && !done; cc++)
-                {
-                    for (int ci = 0; ci < candidates.Length && !done; ci++)
-                    {
-                        text = candidates[ci];
-                        try { rc = eq.Add2(indices[ii], text, creates[cc]); }
-                        catch (COMException ex) { rc = -1; _notes.Add("bind " + paramName + " threw " + ex.HResult); }
-                        if (rc >= 0)
-                        {
-                            done = true;
-                            successCandidate = ci;
-                            successIndex = indices[ii];
-                            successCreate = creates[cc];
-                        }
-                    }
-                }
-            }
-            bool ok = rc >= 0;
-            if (ok)
-            {
-                _bindings[paramName] = dim.FullName;
-                EquationCapability.Remember(cacheVersion, cacheKey,
-                    successCandidate + "|" + successIndex + "|" + successCreate);
-                if (successCandidate != 0) _notes.Add("bind " + paramName + " used form: " + text);
-            }
-            else
-            {
-                EquationCapability.MarkRejected(cacheVersion, cacheKey);
-                _notes.Add("bind " + paramName + " -> " + dim.FullName + " returned rc=" + rc
-                    + " for all four forms; the dimension stays a literal");
-            }
-            return ok;
+            catch (COMException ex) { _notes.Add("literal " + paramName + ": " + ex.Message); }
+            return false;
         }
 
-        /// <summary>Binds a dimension to a SOLIDWORKS expression instead of a bare
-        /// variable. Needed wherever our semantic parameter and the underlying
-        /// dimension differ by a factor: a symmetric extrusion stores half the
-        /// thickness, so binding the full thickness here silently doubles the part.</summary>
         public bool BindDimensionToExpression(IDimension dim, string paramName, string righthand)
         {
-            if (dim == null || righthand == null) return false;
-            if (_disableBindings) { _notes.Add("bindings disabled by request"); return false; }
+            if (dim == null || righthand == null || _disableBindings) return false;
+            RequestedBinds++;
+            string fullName = dim.FullName;
             IEquationMgr eq = (IEquationMgr)_doc.GetEquationMgr();
-            string text = "\"" + dim.FullName + "\" = " + righthand;
-            int rc = eq.Add2(-1, text, true);
-            bool ok = rc >= 0;
-            if (ok) _bindings[paramName] = dim.FullName;
-            else _notes.Add("bind " + paramName + " -> " + dim.FullName + " as " + righthand
-                + " returned rc=" + rc + "; the dimension stays a literal");
-            return ok;
+            string text;
+            if (!EquationCapability.TryBind(eq, fullName, righthand, out text))
+            {
+                _notes.Add("bind " + paramName + " -> " + fullName + " failed: " + text);
+                return false;
+            }
+            AcceptedBinds++;
+            _bindings[paramName] = fullName;
+            return true;
         }
 
         public void Evaluate()
@@ -956,10 +834,8 @@ namespace SwMcp
             }
 
             Profiles.Close(_doc, sk, pr);
-            // 绑定必须发生在改名之前：方程式引用的是「尺寸@草图@文档」这个全名，
-            // 先改名再 Add2 会得到 rc=-1（实测四种写法全失败，格式本身没错）。
-            // 改名之后由 BuildFeatures 末尾的 RepairEquationReferences 把引用改写到新名字。
-            //
+            // Use the final sketch name in both the equation and the public bindings.
+            Rename(pr.SketchFeature, id);
             // 同一条尺寸可能从两处到达（Profiles.Create 的曲线绑定与内联 dimensions
             // 的 name），所以按尺寸全名去重，一条只绑一次。
             HashSet<string> bound = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -979,9 +855,6 @@ namespace SwMcp
                 }
             }
 
-            // Name the sketch after its design id, so the feature tree reads like the
-            // design instead of 草图7, and so inspect action=sketch sketch=<id> finds it.
-            Rename(pr.SketchFeature, id);
             foreach (string note in pr.Notes) _notes.Add(id + ": " + note);
             parametric = pr.Parametric;
             if (pr.SketchFeature != null)

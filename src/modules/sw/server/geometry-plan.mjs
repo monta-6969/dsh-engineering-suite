@@ -349,7 +349,20 @@ export function analyzeSketch(definition, options = {}) {
   const { entities, relations } = collectSketchEntities(definition)
 
   if (entities.length === 0) {
-    blockers.push(codeBlock('EMPTY_SKETCH', '设计定义里没有草图实体：先给 curves 或 primitives'))
+    blockers.push(codeBlock(
+      'EMPTY_SKETCH',
+      '设计定义里没有草图实体：必须先声明独立 {kind:"sketch", id:"s1", plane:0|1|2, curves:[...] 或 primitives:[...]}，再由 extrude/cut/revolve 通过 profile:"s1" 引用（不能把点数组直接写在特征的 profile 里）',
+      {
+        example: {
+          designId: 'part-id',
+          units: 'mm',
+          features: [
+            { kind: 'sketch', id: 's1', plane: 0, primitives: [{ shape: 'circle', center: [0, 0], diameter: 38 }] },
+            { kind: 'extrude', id: 'body', profile: 's1', depth: 8, direction: '+Z' },
+          ],
+        },
+      },
+    ))
   }
 
   // 关系引用必须能解析到实体；解析不到就是定义写错了，不能等到桥接器里才炸。

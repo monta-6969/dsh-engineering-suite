@@ -28,7 +28,7 @@ export function brokerPipeName({ user, host, override = process.env.SW_MCP_BROKE
   if (override) return override
   const name = `${user ?? userInfo().username}@${host ?? hostname()}`.toLowerCase()
   const hash = createHash('sha256').update(name).digest('hex').slice(0, 16)
-  return `\\\\.\\pipe\\sw-mcp-broker-${hash}`
+  return `\\\\.\\pipe\\sw-mcp-broker-${hash}${process.env.SW_MCP_BACKGROUND === '1' ? '-dsh-background' : ''}`
 }
 
 export function encodeMessage(message) {

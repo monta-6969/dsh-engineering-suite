@@ -104,6 +104,7 @@ export async function createSnapshot(options) {
       measures: measures.map((spec) => ({ name: spec.name, measure: spec.measure ?? spec })),
     })
   } catch (error) {
+    if (['OUTPUT_DIRECTORY_FAILED', 'CAPTURE_FAILED', 'SW_BLOCKED_BY_DIALOG', 'SW_COM_ERROR'].includes(error?.code)) throw error
     if (process.env.SW_SNAPSHOT_DEBUG) console.error('[snapshot] atomic failed:', error?.code, error?.message, error?.detail)
     atomic = null
   }

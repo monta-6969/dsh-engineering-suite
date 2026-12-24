@@ -386,8 +386,11 @@ async function fakeManager({ rot = [], env = {} } = {}) {
   check('SwHost.cs：GetActiveObject 位于 AttachActiveObject 方法体内（ExpectedPid==0 分支）',
     declIndex >= 0 && nextIndex > declIndex && useIndex > declIndex && useIndex < nextIndex,
     { declIndex, nextIndex, useIndex })
-  check('SwHost.cs：ExpectedPid != 0 走 AttachBound，else 走 AttachUnbound（没有中途回退）',
-    /if\s*\(ExpectedPid\s*!=\s*0\)\s*AttachBound\(ExpectedPid\);\s*else\s*AttachUnbound\(\);/.test(host))
+  // 2026-12-18：Connect 增加了 `--instance auto` 分支（AttachAuto，先数 ROT
+  // 再绑唯一实例；不经过 GetActiveObject）。旧正则只认 `else AttachUnbound`，
+  // 于是 81/82 误红；这里按当前三分支断言，仍检查「没有任何中途回退」。
+  check('SwHost.cs：ExpectedPid != 0 走 AttachBound，auto 走 AttachAuto，其余走 AttachUnbound（没有中途回退）',
+    /if\s*\(ExpectedPid\s*!=\s*0\)\s*AttachBound\(ExpectedPid\);\s*else if\s*\(AutoBind\)\s*AttachAuto\(\);\s*else\s*AttachUnbound\(\);/.test(host))
   // R12：后门收口。未绑定实例默认必须 fail-closed，只有显式设
   // SW_MCP_ALLOW_ACTIVE_OBJECT=1 才允许旧的「跟随前台」，且那条路要留审计日志。
   check('SwHost.cs：未绑定实例 fail-closed 抛 INSTANCE_NOT_BOUND',

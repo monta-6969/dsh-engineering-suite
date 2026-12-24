@@ -14,7 +14,10 @@ const check = (name, condition, detail = '') => {
   }
 }
 
-/** 一个 8×8 的元件：原点 + 四个角上的引脚，够算包围盒。 */
+/**
+ * 一个 8×8 的元件：原点 + 四个角上的引脚，够算包围盒。
+ * pins[].location 是**页面绝对坐标**（宿主 InspectTool 的真实形状，审计 C-3）。
+ */
 const part = (x, y, name = 'FA3') => ({
   type: 'Function',
   objectId: `${name}@${x},${y}`,
@@ -22,10 +25,10 @@ const part = (x, y, name = 'FA3') => ({
   symbolName: name,
   name: `=+-${name}`,
   pins: [
-    { location: [0, 4], direction: 'Up', index: 0 },
-    { location: [0, -4], direction: 'Down', index: 1 },
-    { location: [8, 4], direction: 'Up', index: 2 },
-    { location: [8, -4], direction: 'Down', index: 3 },
+    { location: [x, y + 4], direction: 'Up', index: 0 },
+    { location: [x, y - 4], direction: 'Down', index: 1 },
+    { location: [x + 8, y + 4], direction: 'Up', index: 2 },
+    { location: [x + 8, y - 4], direction: 'Down', index: 3 },
   ],
 })
 
@@ -57,10 +60,10 @@ check('两组贴在一起 → group_crowded', crowded.issues.some((item) => item
 // 同列挨太紧 → short_wires（「线修长一点」）
 const stubby = {
   placements: [
-    { ...part(40, 240), pins: [{ location: [0, 4], direction: 'Up', index: 0 }, { location: [0, -4], direction: 'Down', index: 1 }] },
-    { ...part(40, 232), pins: [{ location: [0, 4], direction: 'Up', index: 0 }, { location: [0, -4], direction: 'Down', index: 1 }] },
-    { ...part(40, 224), pins: [{ location: [0, 4], direction: 'Up', index: 0 }, { location: [0, -4], direction: 'Down', index: 1 }] },
-    { ...part(40, 216), pins: [{ location: [0, 4], direction: 'Up', index: 0 }, { location: [0, -4], direction: 'Down', index: 1 }] },
+    { ...part(40, 240), pins: [{ location: [40, 244], direction: 'Up', index: 0 }, { location: [40, 236], direction: 'Down', index: 1 }] },
+    { ...part(40, 232), pins: [{ location: [40, 236], direction: 'Up', index: 0 }, { location: [40, 228], direction: 'Down', index: 1 }] },
+    { ...part(40, 224), pins: [{ location: [40, 228], direction: 'Up', index: 0 }, { location: [40, 220], direction: 'Down', index: 1 }] },
+    { ...part(40, 216), pins: [{ location: [40, 220], direction: 'Up', index: 0 }, { location: [40, 212], direction: 'Down', index: 1 }] },
   ],
 }
 const shortWires = appearanceReport(stubby, { pageSize: [420, 297] })

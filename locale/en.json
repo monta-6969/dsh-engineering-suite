@@ -1,6 +1,6 @@
 {
   "plugin": {
     "name": "DSH Engineering Suite",
-    "description": "Lean engineering automation execution base: SOLIDWORKS 2026 modeling/assembly execution hands (sw-native / sw-assembly) plus the shared workflow engine, using the T3 compaction strategy from dsh-coding-next-preset. FreeCAD and EPLAN sources are kept but disabled by default."
+    "description": "Engineering automation execution base: FreeCAD concept-draft board, SOLIDWORKS 2026 background part-modeling and assembly presets, the shared spec.json workflow engine and T3 compaction; also ships the engineering dispatch module (main/lead/worker, enabled per profile). The EPLAN module remains in source but is disabled by default."
   }
 }

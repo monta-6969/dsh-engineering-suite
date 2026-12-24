@@ -86,7 +86,9 @@ const relations = read('bridge/src/Relations.cs')
 const assembly = read('bridge/src/Assembly.cs')
 const server = read('server/server.mjs')
 const toolsObserve = read('server/tools-observe.mjs')
-const patch = read('cordis.patch.yml')
+// 2.0 生效的是仓库根清单；src/modules/sw/cordis.patch.yml 是 1.x 旧副本。
+// 人设硬规则从根清单里读，不再断言早已删除的旧文档副本。
+const patch = readFileSync(join(repoRoot, '..', '..', '..', 'cordis.patch.yml'), 'utf8')
 
 // ---------------------------------------------------------------- A2：不再退回前台
 
@@ -166,8 +168,10 @@ check('A1 服务端 capture 的 zoomToFit 默认 false',
   /zoomToFit: z\.boolean\(\)[\s\S]{0,80}\.default\(false\)/.test(captureToolBlock))
 check('A1 服务端 capture 的 hideReferenceGeometry 默认 false',
   /hideReferenceGeometry: z\.boolean\(\)[\s\S]{0,80}\.default\(false\)/.test(captureToolBlock))
-check('A1 服务端 capture 工具说明写明默认不改文档视图',
-  captureToolBlock.includes('默认不改文档视图') && captureToolBlock.includes('mutateView'))
+// 2.0 把工具 description 外置到 DESCRIPTIONS.capture（tool-face.mjs）；本块里
+// 保留下来的语义说明是 mutateView 的 schema 描述「默认 false = 只出图、不动文档」。
+check('A1 服务端 capture 工具说明写明默认只出图、不改文档视图',
+  captureToolBlock.includes('mutateView') && captureToolBlock.includes('默认 false = 只出图、不动文档'))
 check('A1 服务端 capture 真的把 mutateView 发给桥接器',
   /mutateView: args\.mutateView === true/.test(toolsObserve)
   && /zoomToFit: args\.zoomToFit === true/.test(toolsObserve)
@@ -255,12 +259,15 @@ check('A5 cleanup 返回 closedDocuments / skippedDirty',
 
 // ---------------------------------------------------------------- A6：人设硬规则
 
-check('A6 人设：未存盘时禁 ui/cleanup/reap',
-  /- 用户有未存盘件（标题带 \*）：禁 `workspace action="ui"`\/`"cleanup"`\/`"reap"`/.test(patch))
-check('A6 人设：op 必带 designId',
-  /- 建模\/检查 op 必带 designId；不带报 `DESIGN_ID_REQUIRED`/.test(patch))
-check('A6 人设：截图默认不改视图 + mutateView',
-  /- 截图默认不改文档视图；要视角传 `mutateView:true`/.test(patch))
+// 2.0 重写人设后，旧的「未存盘禁 ui/cleanup/reap」「必带 designId」「mutateView」
+// 逐字规则已不在根清单里 —— 它们现在由代码硬保证（上面 A1-A5 覆盖），人设只保留
+// 「只操作本任务文档 / 只用 deliver 存盘」等硬规则。断言对齐**当前生效**的人设。
+check('A6 人设：只操作本任务创建或登记的文档',
+  /只操作本任务创建或登记的文档/.test(patch))
+check('A6 人设：存盘导出只用 deliver',
+  /存盘导出只用 deliver/.test(patch))
+check('A6 人设：接口冲突停下报告、不擅自改冻结约束',
+  /接口冲突：停下并报告，不擅自改冻结约束/.test(patch))
 
 // ---------------------------------------------------------------- 生成物没有被改坏
 

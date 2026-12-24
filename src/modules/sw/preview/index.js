@@ -3,8 +3,8 @@
  *
  * 给 DSH 文件预览面板里的 3D 成果提供网格数据：
  *   GET  /sw3d/ping        健康检查（python/OCP、缓存目录、three.cjs 是否就位）
- *   GET  /sw3d/resolve     路径 → 格式/网格源/缓存命中
- *   GET  /sw3d/mesh        → S3DM 二进制（application/octet-stream）
+ *   GET  /sw3d/resolve     路径 → 格式/网格源/缓存命中（成功解析会更新 recent 索引，scope=write）
+ *   GET  /sw3d/mesh        → S3DM 二进制（cache miss/refresh 会生成并写缓存，scope=write）
  *   GET  /sw3d/three.js    → vendor/three.cjs 原样返回
  *   POST /sw3d/annotation  标注 upsert / list（GET 等价 list）
  *
@@ -57,7 +57,8 @@ import {
 import { handoffPathFor, writeHandoffFile } from './lib/handoff.js';
 import { findDesignIdForPath } from './lib/paths.js';
 import { readSketchesForPath } from './lib/sketches.js';
-import { hostRejection } from '../../../shared/http-guard.js';
+import { checkLoopbackAccess } from '../../../shared/http-guard.js';
+import { createLiveHost } from './lib/live-host.js';
 import {
   MIN_TOKEN_LENGTH,
   createExtConfigSchema,
@@ -67,7 +68,11 @@ import {
 } from './lib/ext-token.js';
 
 export const name = 'sw-3d-preview';
-export const inject = ['webServer', 'connection'];
+// `connection.admit()` verifies the browser login through
+// `connection.authentication`. Cordis checks that nested read against the
+// context `connection` was read from, so it must be declared here too;
+// otherwise hostRejection() catches the throw and fails closed to 403.
+export const inject = ['webServer', 'connection', 'connection.authentication'];
 
 /**
  * 插件配置（可选，全部有默认值，不配就与旧行为一致）。
@@ -120,11 +125,17 @@ const ROUTES = Object.freeze({
  * 方法表里**没列出的方法**按 `FALLBACK_SCOPE` 处理（最严）。
  */
 export const ROUTE_SCOPES = Object.freeze({
+  // 真正只读（不落盘）：ping 只探测环境；three.js 只读 vendor；sketches 只读 project json。
   [ROUTES.ping]: 'read',
   [ROUTES.three]: 'read',
   [ROUTES.sketches]: 'read',
-  [ROUTES.mesh]: 'read',
-  [ROUTES.resolve]: 'read',
+  // C7：下面两条虽然都是 GET，但都会写盘，按上面「read = 只读、不落盘」的定义必须归为 write：
+  //   /sw3d/mesh    —— cache miss / refresh 时 ensureDir + 写临时文件 + rename 生成 S3DM 缓存；
+  //   /sw3d/resolve —— resolveSource() 成功后 rememberResolvedPath() 重写最近成功解析索引。
+  // 别因为「GET 一般是读」就改回 read：那等于给只读 token 开一个写盘入口。只读 token
+  // 访问它们在 allowTrusted 阶段就得到与未授权相同的 401；外部取网格请显式授予 write。
+  [ROUTES.mesh]: 'write',
+  [ROUTES.resolve]: 'write',
   // GET 列出标注 = 只读；POST 可能是 op:'upsert'，会追加写 annotations.jsonl。
   // 注意 POST 的 op:'list' 也是读，但它与 upsert 共用一条路由，按最严的 upsert 归类。
   [ROUTES.annotation]: Object.freeze({ GET: 'read', POST: 'write' }),
@@ -484,14 +495,18 @@ function createHandlers(ctx, externalAuth) {
   }
 
   /**
-   * 信任栅栏（原有逻辑，逐字节保留）：返回 true = 放行。
+   * 信任栅栏：返回 true = 放行。
+   *
+   * 第一道由 `checkLoopbackAccess()` 询问宿主（`Connection.admit`：Host/Origin/来源
+   * 校验 + 凭据认证）；宿主放行即通过（包括 `trustedHosts` 与监听器绑定地址，见
+   * shared/http-guard.js 的 F4 说明）。没有宿主栅栏的离线环境才退回环回同源兜底。
    *
    * 顺序硬要求：先走原有栅栏；通过就立刻返回，外部 token 完全不参与 ——
    * 浏览器路径的行为因此与加这段代码之前完全一致。
    */
   function allowTrusted(req, res, routePath) {
     // 0.3.x 的 Connection 用 admit() 取代 requestRejection()，统一走 shared/http-guard.js。
-    const rejection = hostRejection(ctx, req);
+    const rejection = checkLoopbackAccess(ctx, req);
     if (rejection === undefined) return true;
 
     // —— 原有栅栏失败，才尝试外部旁路 ——
@@ -598,6 +613,11 @@ function createHandlers(ctx, externalAuth) {
       format: resolved.format,
       meshSource: resolved.meshSource,
       sibling: resolved.sibling || null,
+      stale: !!resolved.stale,
+      canGenerate: !!resolved.canGenerate,
+      updatedAt: resolved.updatedAt,
+      summary: resolved.summary,
+      previewWarning: resolved.previewWarning,
       bytes: resolved.bytes,
       mtimeMs: resolved.mtimeMs,
       designId: resolved.designId || '',
@@ -605,7 +625,6 @@ function createHandlers(ctx, externalAuth) {
       fallback: resolved.fallback || null,
       // sketch-only：草图视图（没有实体网格）。多这两块让客户端不用猜。
       sketch: resolved.sketch || null,
-      deliver: resolved.deliver || null,
       precision: {
         tier: params.tier || '',
         deflectionMm: params.deflection,
@@ -645,7 +664,7 @@ function createHandlers(ctx, externalAuth) {
     const temporary = `${cacheFile}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
     try {
       ensureDir(path.dirname(cacheFile));
-      if (resolved.meshSource === 'step' || resolved.meshSource === 'sibling-step' || resolved.meshSource === 'fallback-step') {
+      if (['sidecar-step','step','sibling-step','fallback-step'].includes(resolved.meshSource)) {
         const python = await pythonInfo();
         if (!python.ok || !python.ocp) {
           return {
@@ -759,7 +778,7 @@ function createHandlers(ctx, externalAuth) {
     //     而且客户端无法区分「模型确实是空的」与「这个文件压根没有网格源」。
     //  2) JSON 响应能被客户端按 content-type 一眼分流（不必先试解析二进制），
     //     `mode:'sketch-only'` 是显式枚举，未来加别的降级模式也不会和网格混淆。
-    //  3) S3DM 里没有地方塞「下一步该干什么」（sketchUrl / deliver），JSON 里能。
+    //  3) JSON 里可附加 sketchUrl。
     // 既有行为不受影响：STEP/STL/OBJ 与「有同名 STEP 的 SLDPRT」都走下面的原路径，逐字节不变。
     if (resolved.meshSource === 'sketch-only') {
       const sketchUrl = (resolved.sketch && resolved.sketch.url) ||
@@ -772,7 +791,6 @@ function createHandlers(ctx, externalAuth) {
         format: resolved.format,
         designId: resolved.designId || '',
         sketchUrl,
-        deliver: resolved.deliver || null,
         sketch: resolved.sketch || null,
         hint: '这个文件没有可用的 STEP 网格：当前只显示草图轮廓，没有实体。面/边/点拾取、剖切、封盖、取样都不可用。',
         hints: resolved.hints || [],
@@ -1230,7 +1248,8 @@ export function apply(ctx, config) {
           //
           // 所以这里显式声明 'anonymous'：宿主只放行不认证，信任判定仍然由本插件两道栅栏负责，
           // 顺序不变（allowTrusted）：
-          //   1) 先 hostRejection()（= Connection.admit：Host/Origin 来源校验 + 凭据认证），
+          //   1) 先 checkLoopbackAccess()（= Connection.admit：Host/Origin 来源校验 + 凭据认证；
+          //      trustedHosts / 绑定地址由宿主放行，见 http-guard.js F4），
           //      浏览器同源请求在这里通过，与匿名声明无关；
           //   2) 第 1 道失败才走 extToken 旁路（默认关闭，配了才放行，且带 scope 判定）。
           // 删掉第 1 道或把这里换成 'required' 都会让外部访问失效，别改。
@@ -1248,4 +1267,5 @@ export function apply(ctx, config) {
   register(ROUTES.handoff, handlers.handoff, 'sw-3d-preview:handoff');
   register(ROUTES.snapshot, handlers.snapshot, 'sw-3d-preview:snapshot');
   register(ROUTES.sketches, handlers.sketches, 'sw-3d-preview:sketches');
+  createLiveHost().install(ctx);
 }

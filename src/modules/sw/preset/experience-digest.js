@@ -24,10 +24,13 @@ const MAX_LINES = 8
 const CACHE_MS = 60_000
 const DAY_MS = 24 * 3600_000
 
+// 读盘缓存可以跨挂载共享（同一份文件的相同 mtime/size 就是同一份结果，纯函数）。
+// 会话「已注入」集合、定时器、logger、活动时间则是每个 apply 挂载自己的状态：模块级
+// 变量在重载/多预设同进程挂载时会互相覆盖（idleTimer 后写盖前写 → 前一个定时器
+// 永远清不掉；两个挂载共享 injected 会让其中一个永远不注入）。
 let cache = { at: 0, stamp: '', lines: [] }
-const injected = new Set()
 const MAX_SESSIONS = 64
-function rememberSession(key) {
+function rememberSession(injected, key) {
   injected.add(key)
   // 单进程长期复用也要有个上限：只记住最近 64 个会话，旧的让它再注入一次也无害。
   if (injected.size > MAX_SESSIONS) injected.delete(injected.values().next().value)
@@ -108,7 +111,8 @@ function loadLines() {
   const root = dataRoot()
   const records = readJsonl(path.join(root, 'knowledge', 'records.jsonl'))
   const notes = readJsonl(path.join(root, 'knowledge', 'notes.jsonl'))
-  const stamp = `r:${records.stamp}|n:${notes.stamp}`
+  // root 进缓存键：同一进程里换了 SW_MCP_DATA 不会拿旧数据目录的缓存。
+  const stamp = `root:${root}|r:${records.stamp}|n:${notes.stamp}`
   const now = Date.now()
   if (cache.stamp === stamp && now - cache.at < CACHE_MS) return cache.lines
 
@@ -230,54 +234,56 @@ function compactNotes(root) {
   return changed
 }
 
-let lastCompactAt = 0
-function compactOnGoalDone(exec) {
+function compactOnGoalDone(exec, mount) {
   if (exec?.name !== 'update_goal') return
   if (!['complete', 'blocked'].includes(exec.arguments?.action)) return
-  if (Date.now() - lastCompactAt < 60_000) return
-  lastCompactAt = Date.now()
+  if (Date.now() - mount.lastCompactAt < 60_000) return
+  mount.lastCompactAt = Date.now()
   try {
     const merged = compactNotes(dataRoot())
-    if (merged > 0) ctxLogger?.(`experience-digest: 归并了 ${merged} 条重复经验`)
+    if (merged > 0) mount.ctxLogger?.(`experience-digest: 归并了 ${merged} 条重复经验`)
   } catch { /* 归并失败不影响工具结果 */ }
 }
-let ctxLogger = null
 
 // 空闲归并：没有目标收尾也要整理。会话空闲 30 分钟后每隔一段时间检查一次，
 // 同一批重复经验只留最新一条；6 小时内不重复扫同一个文件。
 const IDLE_MS = 30 * 60_000
 const IDLE_CHECK_MS = 10 * 60_000
 const IDLE_COMPACT_MS = 6 * 3600_000
-let lastActivityAt = Date.now()
-let lastIdleCompactAt = 0
-let idleTimer = null
 
-function compactWhenIdle(logger) {
-  if (Date.now() - lastActivityAt < IDLE_MS) return
-  if (Date.now() - lastIdleCompactAt < IDLE_COMPACT_MS) return
-  lastIdleCompactAt = Date.now()
+function compactWhenIdle(mount) {
+  if (Date.now() - mount.lastActivityAt < IDLE_MS) return
+  if (Date.now() - mount.lastIdleCompactAt < IDLE_COMPACT_MS) return
+  mount.lastIdleCompactAt = Date.now()
   try {
     const merged = compactNotes(dataRoot())
-    if (merged > 0) logger?.info?.(`experience-digest: 空闲归并了 ${merged} 条重复经验`)
+    if (merged > 0) mount.ctxLogger?.info?.(`experience-digest: 空闲归并了 ${merged} 条重复经验`)
   } catch { /* 空闲整理失败不影响后续 */ }
 }
 
 export function apply(ctx) {
-  ctxLogger = ctx.logger ?? null
-  idleTimer = setInterval(() => compactWhenIdle(ctx.logger), IDLE_CHECK_MS)
+  // 每个挂载一份状态（见文件顶部）；dispose 只清自己那一个定时器。
+  const mount = {
+    ctxLogger: ctx.logger ?? null,
+    injected: new Set(),
+    lastCompactAt: 0,
+    lastActivityAt: Date.now(),
+    lastIdleCompactAt: 0,
+  }
+  const idleTimer = setInterval(() => compactWhenIdle(mount), IDLE_CHECK_MS)
   idleTimer.unref?.()
-  ctx.on('dispose', () => { if (idleTimer) clearInterval(idleTimer) })
+  ctx.on('dispose', () => { clearInterval(idleTimer) })
   ctx.on('tools/execute', async (exec, next) => {
-    lastActivityAt = Date.now()
+    mount.lastActivityAt = Date.now()
     const result = await next()
-    compactOnGoalDone(exec)
+    compactOnGoalDone(exec, mount)
 
     try {
       const key = sessionKey(exec)
-      if (injected.has(key)) return result
+      if (mount.injected.has(key)) return result
 
       // 会话里第一次调用就注入；之后不再打扰。
-      rememberSession(key)
+      rememberSession(mount.injected, key)
       const text = digestText(loadLines())
       if (!text) return result
       if (!result || result.isError) {

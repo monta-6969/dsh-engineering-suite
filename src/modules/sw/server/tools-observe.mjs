@@ -9,6 +9,7 @@
 // by the renderer that drew it — not by mapping coordinates into an image frame
 // whose basis we would have to reverse-engineer.
 
+import { ensureOutputParent } from './output-paths.mjs'
 import { describeMeasure, measureHints } from './verify.mjs'
 import { dofFromMates } from './dof.mjs'
 import { describeEvidence, loadDrawing, validateDrawing } from './drawing-evidence.mjs'
@@ -20,57 +21,9 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync 
 import { homedir } from 'node:os'
 import { basename, dirname, extname, join as pathJoin, resolve as resolvePath } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readLiveRecord } from './review-live.mjs'
 
 const serverDir = dirname(fileURLToPath(import.meta.url))
-
-/** 读 review-gate.js 落的状态盘：每个会话一条最新记录，取最近更新的那条。 */
-function readReviewState({ designId, documentPath } = {}) {
-  // 没有 designId 就不猜。以前会退回「所有会话里最新的一条」，于是本会话问
-  // 「这一版审过没有」，拿回来的是别的零件（实测拿到 gate-live 的 passed）——
-  // 「找到了」在这里比「找不到」危险得多。
-  if (typeof designId !== 'string' || designId.length === 0) {
-    return { record: null, path: null, tried: [], count: 0, reason: 'NO_DESIGN_ID' }
-  }
-  // SW_MCP_DATA 一设就只认它：测试要的是「这一盘里没有记录」，
-  // 回退到真盘会把别的会话的结论当成本次的，那种「找到了」比找不到更糟。
-  const roots = process.env.SW_MCP_DATA
-    ? [process.env.SW_MCP_DATA]
-    : [
-      process.env.LOCALAPPDATA ? pathJoin(process.env.LOCALAPPDATA, 'sw-mcp') : null,
-      pathJoin(homedir(), 'AppData', 'Local', 'sw-mcp'),
-    ]
-  const tried = []
-  for (const root of roots) {
-    if (!root) continue
-    const file = pathJoin(root, 'review', 'runs.json')
-    tried.push(file)
-    let raw
-    try {
-      raw = readFileSync(file, 'utf8')
-    } catch {
-      continue
-    }
-    let store
-    try {
-      store = JSON.parse(raw)
-    } catch {
-      continue
-    }
-    const sessions = Object.values(store?.sessions ?? {}).filter((r) => r && typeof r === 'object')
-    if (sessions.length === 0) return { record: null, path: file, tried, count: 0 }
-    // designId 是主键；documentPath 给得更细时再比一次 —— 同一个设计可能先后
-    // 落在两个零件文件上，只按 designId 匹配会把上一版的结论当这一版。
-    const scoped = sessions.filter((r) => r.designId === designId
-      && (typeof documentPath !== 'string' || documentPath.length === 0 || r.documentPath === documentPath))
-    // 指定了 designId 就必须是它的记录：退回「所有会话里最新的一条」会把别的零件的
-    // 结论当成本次的结论 —— 「找到了」在这里比找不到危险得多。
-    if (scoped.length === 0) return { record: null, path: file, tried, count: sessions.length, reason: 'NO_MATCH' }
-    const pool = scoped
-    pool.sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')))
-    return { record: pool[0], path: file, tried, count: sessions.length }
-  }
-  return { record: null, path: null, tried, count: 0 }
-}
 
 
 // 工具产出的图片落在这里，名字短、可覆盖，进程启动时清一次。
@@ -116,7 +69,11 @@ function pruneImages({ keep = 200, maxAgeDays = 2, tmp } = {}) {
 /** 短名：fig-07.png / cmp-03.png / shot-12.png，序号在同一进程里递增。 */
 function imagePath(kind, wanted) {
   if (!IMAGE_DIR) throw new Error("imagePath used before registerObserveTools")
-  if (wanted) return wanted.toLowerCase().endsWith(".png") ? wanted : `${wanted}.png`
+  if (wanted) {
+    const path = wanted.toLowerCase().endsWith('.png') ? wanted : `${wanted}.png`
+    ensureOutputParent(path)
+    return path
+  }
   mkdirSync(IMAGE_DIR, { recursive: true })
   imageSeq += 1
   if (imageSeq % 20 === 0) pruneImages()
@@ -392,7 +349,7 @@ export function registerObserveTools(server, z, deps) {
         designId: designIdArg,
         drawingPath: z.string().optional().describe('evidence 动作：直接指向一份读图记录；省略时按 designId 找 drawings/<id>/drawing.json'),
         documentPath: z.string().optional().describe('review 动作：模型的零件文件全路径；给了就连同 designId 一起匹配，避免把上一版或别的零件的结论当这一版'),
-        format: z.enum(['tree', 'geometry', 'both']).default('both').describe('model 动作要看的内容'),
+        format: z.enum(['tree', 'geometry', 'both']).default('both').describe('model 的 geometry/both 中，measurements.holes 按同轴同径合并圆柱面，含外圆。axisPoint 单位 mm，axisDir 为单位向量。仅查内孔用 action="measure" measure={kind:"holes"}'),
         includeImage: z.boolean().optional().describe('是否把预览图作为图片返回，默认 false'),
         imagePath: z.string().optional().describe('预览图落盘路径'),
         width: z.number().int().min(320).max(2560).optional().describe('图宽，默认 1280'),
@@ -623,61 +580,101 @@ export function registerObserveTools(server, z, deps) {
         }
       }
       if (args.action === 'review') {
-        // 状态盘由 review-gate.js（宿主侧插件）写，这里只读。为什么不在这一侧写：
-        // 审查要用 subagents + attachments 服务，那两样在宿主侧；MCP 服务是独立进程，
-        // 拿不到它们。一个人写、一个人读，比两边都写更不容易互相覆盖。
+        // 2.0.0 的审查是**纯程序化证据门**（review-gate.js 只写 live.json 的 delivery /
+        // verify / relationAudit / images 与 bypass.jsonl），旧的 review/runs.json
+        // 状态盘已经没有任何写入方。这里改为回放 live.json 里这一版的真实事实：
+        // 交付审批是否落在当前 revision、verify 量的是哪一版、关系审计是哪一版、
+        // 当前 revision 有几张图。它只回放，不发起新审查，也不猜别的设计。
         const wantId = typeof args.designId === 'string' && args.designId.length > 0
           ? args.designId
           : resolveDesignId(args.designId)
-        const loaded = readReviewState({ designId: wantId, documentPath: args.documentPath })
-        if (loaded.record === null) {
+        const root = dataDir ?? pathJoin(process.env.LOCALAPPDATA ?? pathJoin(homedir(), 'AppData', 'Local'), 'sw-mcp')
+        const liveFile = pathJoin(root, 'review', 'live.json')
+        const record = wantId ? readLiveRecord({ dataDir: root, designId: wantId }) : null
+        if (record === null) {
+          const noId = !(typeof wantId === 'string' && wantId.length > 0)
           return ok(
             envelope({
-              summary: loaded.reason === 'NO_DESIGN_ID'
+              summary: noId
                 ? '不知道你在问哪个件：带上 designId 再问（我不会替你猜是哪一个）'
-                : `没有 ${wantId} 的审查记录（没审过 / 没交付过 / 审查门没挂载）`,
+                : `没有 ${wantId} 的程序化审查记录（还没有 build / capture / deliver 落账）`,
               designId: wantId,
               status: 'not-run',
-              changes: { path: loaded.path, tried: loaded.tried, sessions: loaded.count, reason: loaded.reason ?? 'NO_RECORD' },
-              nextActions: [
-                '审查发生在交付与宣布完成的那一刻：先 capture 一张模型图，再 deliver 或 update_goal',
-                '想看当前阶段可以在交付失败时读被拒绝的理由，它带差异与区域',
-              ],
+              changes: {
+                path: liveFile,
+                tried: [liveFile],
+                sessions: 0,
+                source: 'review/live.json',
+                reason: noId ? 'NO_DESIGN_ID' : 'NO_RECORD',
+              },
+              nextActions: noId
+                ? ['带上 designId 再问；qa action="review" 不会替你猜是哪一个设计']
+                : [
+                  'qa action="review" 只回放已发生的程序化事实，不发起新审查：先 build → capture → deliver',
+                  '交付门在 deliver 前当场检查：designId 显式给出 + 当前 revision 至少一张图；verify 与关系审计是提示、不阻断',
+                ],
             }),
           )
         }
-        const record = loaded.record
-        const diff = (record.differences ?? []).slice(0, 6)
-        const lines = diff.map((d) => `· ${d.region}：图纸「${d.expected}」，模型「${d.actual}」`)
+        const revision = Number.isFinite(record.revision) ? record.revision : 0
+        const delivery = record.delivery !== null && typeof record.delivery === 'object' ? record.delivery : null
+        const deliveryCurrent = delivery !== null && delivery.approvedAtRevision === revision
+        const verify = record.verify !== null && typeof record.verify === 'object' ? record.verify : null
+        const verifyRevision = verify === null ? null
+          : (Number.isFinite(verify.revision) ? verify.revision : (Number.isFinite(verify.atRevision) ? verify.atRevision : null))
+        const verifyCurrent = verify !== null && verifyRevision === revision
+        const relationAudit = record.relationAudit !== null && typeof record.relationAudit === 'object' ? record.relationAudit : null
+        const relationRevision = relationAudit !== null && Number.isFinite(relationAudit.revision) ? relationAudit.revision : null
+        const images = Array.isArray(record.images)
+          ? record.images.filter((item) => item?.atRevision === revision && typeof item?.path === 'string')
+          : []
+        const status = deliveryCurrent ? 'ok' : (verifyCurrent && verify.status === 'failed' ? 'failed' : 'not-run')
+        const lines = [
+          deliveryCurrent
+            ? `这一版已通过交付门：revision ${revision}，${delivery.kind ?? '交付'} → ${delivery.path ?? '?'}`
+            : delivery !== null
+              ? `这一版还没交付：交付审批停在 revision ${delivery.approvedAtRevision ?? '?'}，当前 revision ${revision}`
+              : `这一版还没交付（revision ${revision}）：没有 delivery 审批记录`,
+          verify === null
+            ? 'verify：没有记录（qa action="verify" 尚未跑过）'
+            : `verify：${verify.status ?? '?'}（量的是 revision ${verifyRevision ?? '?'}${verifyCurrent ? '' : '，已过期'}）`,
+          relationAudit === null
+            ? '关系审计：没有记录'
+            : `关系审计：revision ${relationRevision ?? '?'}${relationRevision === revision ? '' : '（已过期）'}，gaps ${Array.isArray(relationAudit.gaps) ? relationAudit.gaps.length : '?'}`,
+          `当前 revision ${revision} 的图：${images.length} 张`,
+        ]
         return ok(
           envelope({
-            summary: [
-              `${record.phase === 'passed' ? '已审过并通过' : record.phase === 'different' ? '审过但有差异' : record.phase === 'incomplete' ? '审了但证据不足' : '审查中/未审'}`,
-              `（modelRevision ${record.modelRevision ?? '?'}，结论 ${record.result ?? '?'}，把握 ${record.confidence ?? '?'}）`,
-              ...lines,
-              ...(record.unresolved ?? []).slice(0, 3).map((u) => `· 待辨识：${u}`),
-            ].join(String.fromCharCode(10)),
-            designId: record.designId ?? args.designId,
-            status: record.phase === 'passed' ? 'ok' : record.phase === 'different' ? 'failed' : 'not-run',
+            summary: lines.join(String.fromCharCode(10)),
+            designId: wantId,
+            status,
             changes: {
-              path: loaded.path,
-              phase: record.phase,
-              result: record.result,
-              confidence: record.confidence,
-              modelRevision: record.modelRevision,
-              reviewedRevision: record.reviewedRevision,
-              snapshotId: record.snapshotId,
-              artifactHash: record.artifactHash,
-              observations: record.observations ?? [],
-              differences: diff,
-              unresolved: record.unresolved ?? [],
-              history: (record.history ?? []).slice(-5),
+              path: liveFile,
+              source: 'review/live.json',
+              revision,
+              delivery,
+              deliveryCurrent,
+              deliveryApprovedAtRevision: delivery?.approvedAtRevision ?? null,
+              verify,
+              verifyRevision,
+              verifyCurrent,
+              relationAudit,
+              relationAuditRevision: relationRevision,
+              relationAuditCurrent: relationRevision === revision,
+              images: images.map((item) => ({ path: item.path, atRevision: item.atRevision, origin: item.origin ?? null })),
+              imageCount: images.length,
+              documentTitle: typeof record.documentTitle === 'string' ? record.documentTitle : null,
+              documentPath: typeof record.documentPath === 'string' ? record.documentPath : null,
+              updatedAt: record.updatedAt ?? null,
             },
-            nextActions: record.phase === 'passed'
-              ? ['这一版可以交付；交付后改过几何就要重新审']
-              : record.phase === 'different'
-                ? ['按 differences[].region 定位改模型，改完重新 capture 再交付']
-                : ['证据不足：补一张能看清争议区域的视图（capture view 或 inspect action=compare）'],
+            nextActions: deliveryCurrent
+              ? ['这一版已交付；改过几何后旧审批自动失效（revision 变），要重新 capture 再 deliver']
+              : verifyCurrent && verify.status === 'failed'
+                ? ['按 verify 的 failed 项改模型，再重跑 qa action="verify" 并重新 capture']
+                : [
+                  '先 capture 一张当前 revision 的模型图；改动过几何/尺寸后旧图和旧 verify 都算过期',
+                  '然后 deliver：交付门当场核对当前 revision 的图，通过后这里才会显示「已通过交付门」',
+                ],
           }),
         )
       }
@@ -1427,7 +1424,6 @@ export function registerObserveTools(server, z, deps) {
     },
     async (args) => {
       const started = Date.now()
-      const path = resolvePath(args.path ?? imagePath('shot'))
       let designId = typeof args.designId === 'string' ? args.designId : null
       try {
         // designId must reach the bridge: without it the bridge falls back to
@@ -1435,6 +1431,7 @@ export function registerObserveTools(server, z, deps) {
         // whenever more than one is open — and the picture still comes back fine.
         // F3：所以这里从「必须带」升级成真的拒（以前省略就传 null 下去）。
         designId = needDesignId(args.designId, 'capture')
+        const path = resolvePath(args.path ?? imagePath('shot'))
         if (Array.isArray(args.views) && args.views.length > 0) {
           const shots = []
           const warnings = []
@@ -1462,12 +1459,20 @@ export function registerObserveTools(server, z, deps) {
               }
             }
             const viewPath = path.replace(/\.png$/i, '') + '-' + (i + 1) + '-' + view.replace(/[^a-z0-9]+/gi, '') + '.png'
-            const shot = await callBridge('capture', {
-              designId, path: viewPath, width: args.width, height: args.height,
-              highlight: args.highlight, caption: args.caption,
-              mutateView: true, view: NAMED[view.toLowerCase()] ?? view, zoomToFit: true,
-            })
+            let shot
+            try {
+              shot = await callBridge('capture', {
+                designId, path: viewPath, width: args.width, height: args.height,
+                highlight: args.highlight, caption: args.caption,
+                mutateView: true, view: NAMED[view.toLowerCase()] ?? view, zoomToFit: true,
+              })
+            } catch (error) {
+              if (error.code !== 'CAPTURE_FAILED') throw error
+              warnings.push({ view, path: viewPath, code: error.code, message: error.message, detail: error.detail })
+              continue
+            }
             if (shot?.saved) shots.push({ view, path: viewPath, bytes: shot.bytes })
+            else warnings.push({ view, path: viewPath, error: shot?.error, errors: shot?.errors, saved: false })
           }
           const missing = args.views.length - shots.length
           return {
@@ -1502,7 +1507,10 @@ export function registerObserveTools(server, z, deps) {
           return failed({
             op: 'capture',
             designId,
-            error: fail('CAPTURE_FAILED', `SOLIDWORKS 没有写出图片（${path}）`),
+            error: fail(result.error?.code ?? 'CAPTURE_FAILED',
+              result.error?.message ?? `SOLIDWORKS 没有写出图片（${path}）`,
+              { path, saved: result.saved, bytes: result.bytes, viewMutated: result.viewMutated,
+                errors: result.errors, warnings: result.warnings, ...result.error?.detail }),
           })
         }
         // F6：拍到的不是这一份文档 → 这张图不能当「这一版的证据」。

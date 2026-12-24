@@ -1,13 +1,17 @@
-// 审查状态盘：谁审的、审的哪一版、结论是什么、交付出去的又是哪个文件。
+// 审查状态（2.0.0）：live.json 是唯一的程序化证据盘。
 //
-// 为什么单独一条测试：review-gate 的「拒绝」行为有测试，但「事后能不能查」没有。
-// 施工提示词要的是可追溯 —— 拒绝理由只留在对话里，重启之后就没了；状态盘是留给
-// 下一次会话、留给 inspect action="review"、也留给「这份交付文件是不是审过那一版」。
-import { createHash } from 'node:crypto'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+// 1.x 的 runs.json + 独立审查子代理已删除。现在 review-gate 只写两类状态：
+//   · live.json：revision / images / verify / relationAudit / delivery / documentTitle；
+//   · review/bypass.jsonl：force:"manual" 的逃生留痕。
+// 本测试覆盖：live 记录生命周期（图片、verify、审批按 revision 失效、文档标题）、
+// qa/constraints 拆组后宿主门仍能按真实工具名记账、以及不再产生 runs.json。
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../preset/review-gate.js'
+import {
+  bumpRevision, liveDesignIds, readLive, readLiveRecord, recordDeliveryApproval, recordDocumentTitle, recordImage, recordVerify,
+} from '../server/review-live.mjs'
 
 let passed = 0
 const failures = []
@@ -21,175 +25,142 @@ function check(name, ok, detail) {
   }
 }
 
-/** 一个够用的假 ctx：只实现 review-gate 真正用到的四件事。 */
-function fakeCtx({ subagents, attachments, logger }) {
-  const handlers = new Map()
-  return {
-    logger: logger ?? { warn() {}, info() {}, debug() {} },
-    get(name) {
-      if (name === 'subagents') return subagents
-      if (name === 'attachments') return attachments
-      return undefined
+const root = mkdtempSync(join(tmpdir(), 'sw-review-state-'))
+const dataDir = join(root, 'data')
+mkdirSync(join(dataDir, 'review'), { recursive: true })
+process.env.SW_MCP_DATA = dataDir
+const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c6300010000050001' + '0d0a2db40000000049454e44ae426082', 'hex')
+const shot = join(root, 'shot-01.png')
+const cmp = join(root, 'cmp-01.png')
+writeFileSync(shot, PNG)
+writeFileSync(cmp, PNG)
+
+// ─────────────────────────────────────────────── 1. live 记录生命周期（纯函数）
+{
+  const designId = 'p2-housing'
+  bumpRevision({ dataDir, designId })
+  recordImage({ dataDir, designId, imagePath: shot, origin: 'capture', view: 'iso' })
+  recordVerify({
+    dataDir, designId,
+    verify: {
+      status: 'ok',
+      checks: [{ name: '孔位', status: 'pass' }, { name: '外径', status: 'pass' }],
+      unmeasured: [],
+      summary: '全部量到',
     },
+  })
+  const rev1 = readLiveRecord({ dataDir, designId })
+  check('bumpRevision → revision 1', rev1.revision === 1, rev1.revision)
+  check('recordImage 把图挂在当前 revision 上', rev1.images?.[0]?.atRevision === 1 && rev1.images?.[0]?.origin === 'capture', rev1.images)
+  check('recordVerify 把结论挂在当前 revision 上', rev1.verify?.revision === 1 && rev1.verify?.status === 'ok', rev1.verify)
+  check('recordVerify 保留逐条 checks / unmeasured', rev1.verify?.checks?.length === 2 && Array.isArray(rev1.verify?.unmeasured), rev1.verify)
+
+  bumpRevision({ dataDir, designId })
+  const rev2 = readLiveRecord({ dataDir, designId })
+  check('再改几何 → revision 2', rev2.revision === 2, rev2.revision)
+  check('旧 verify 不被清掉（留着才能判出「量的是改之前那一版」）',
+    rev2.verify?.revision === 1 && rev2.verify?.status === 'ok', rev2.verify?.revision)
+  check('旧图还在但 atRevision=1（不是当前版的图）', rev2.images?.every((item) => item.atRevision === 1), rev2.images)
+
+  recordImage({ dataDir, designId, imagePath: cmp, origin: 'compare' })
+  recordDeliveryApproval({ dataDir, designId, kind: 'sldprt', path: join(root, 'p2.SLDPRT'), bytes: 2048 })
+  recordDocumentTitle({ dataDir, designId, title: 'p2-housing.SLDPRT', documentPath: join(root, 'p2.SLDPRT') })
+  const rev2b = readLiveRecord({ dataDir, designId })
+  check('第二轮有当前 revision 的 compare 图', rev2b.images?.some((item) => item.path === cmp && item.atRevision === 2 && item.origin === 'compare'), rev2b.images)
+  check('交付审批钉在当前 revision（approvedAtRevision=2）', rev2b.delivery?.approvedAtRevision === 2 && rev2b.delivery?.kind === 'sldprt', rev2b.delivery)
+  check('文档标题登记进 live（F6 期望标题来源）', rev2b.documentTitle === 'p2-housing.SLDPRT' && rev2b.documentPath === join(root, 'p2.SLDPRT'), rev2b.documentTitle)
+  check('liveDesignIds 列出该设计', liveDesignIds({ dataDir }).includes(designId), liveDesignIds({ dataDir }))
+  check('readLive 按 designId 命中同一条', readLive({ dataDir, designId }).matchedBy === 'designId', readLive({ dataDir, designId }).matchedBy)
+
+  bumpRevision({ dataDir, designId })
+  const rev3 = readLiveRecord({ dataDir, designId })
+  check('再改一次几何 → 旧审批自动失效（3 ≠ 2）', rev3.delivery?.approvedAtRevision === 2 && rev3.revision === 3, rev3.delivery)
+}
+
+// ─────────────────────────────────────────────── 2. 宿主门按真实拆组工具名记账
+function makeContext() {
+  const handlers = new Map()
+  const warnings = []
+  const ctx = {
+    logger: { warn: (message) => warnings.push(String(message)), info: () => {} },
     on(event, handler) {
       const list = handlers.get(event) ?? []
       list.push(handler)
       handlers.set(event, list)
       return () => {}
     },
-    async emit(event, payload, terminal = async (value) => value) {
-      const list = handlers.get(event) ?? []
-      if (event === 'tools/pre-execute' || event === 'tools/execute') {
-        // 真的 waterfall：next() 调用下一个处理器，最后一个之后才落到终端函数。
-        const run = async (index) => {
-          const handler = list[index]
-          if (handler === undefined) return terminal(payload)
-          return handler(payload, () => run(index + 1))
-        }
-        return run(0)
-      }
-      for (const handler of list) await handler(payload)
-      return terminal(payload)
-    },
   }
+  apply(ctx, {})
+  const fire = async (event, payload, fallback) => {
+    const list = handlers.get(event) ?? []
+    const run = async (index) => {
+      const handler = list[index]
+      if (handler === undefined) return fallback()
+      return handler(payload, () => run(index + 1))
+    }
+    return run(0)
+  }
+  return { fire, warnings }
 }
+const execOf = (name, args, sid) => ({ name, arguments: args, agent: { id: sid, session: { id: sid } } })
+const okEnv = (extra = {}) => ({ content: [{ type: 'text', text: JSON.stringify({ status: 'ok', designId: 'split-gate', ...extra }) }] })
+const allow = async () => ({ kind: 'allow' })
+const sid = 'state-2'
+const designId = 'split-gate'
+const { fire, warnings } = makeContext()
 
-const root = mkdtempSync(join(tmpdir(), 'sw-review-state-'))
-process.env.SW_MCP_DATA = root
+// build（model 组）→ 没有图：硬拦
+await fire('tools/execute', execOf('mcp__sw__model', { action: 'build', designId }, sid), async () => okEnv())
+const noView = await fire('tools/pre-execute', execOf('mcp__sw__deliver', { designId }, sid), allow)
+check('build 之后没有图 → NO_CURRENT_VIEW', noView?.kind === 'deny' && /NO_CURRENT_VIEW/.test(String(noView.reason)), noView?.kind)
 
-const imagesDir = join(root, 'images')
-mkdirSync(imagesDir, { recursive: true })
-const modelPng = join(imagesDir, 'model.png')
-writeFileSync(modelPng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 0]))
-const artifact = join(root, 'p2.SLDPRT')
-writeFileSync(artifact, 'pretend-solidworks-file')
-
-const structured = {
-  verdict: 'different',
-  confidence: 0.82,
-  observations: [
-    {
-      item: '左侧端槽的开口',
-      status: 'different',
-      sourceRegion: [0.12, 0.28, 0.19, 0.35],
-      modelRegion: [0.11, 0.27, 0.2, 0.36],
-      observedDifference: '参考图通到端面，模型这一侧仍封闭',
-    },
-    { item: '主孔', status: 'match', sourceRegion: [0.4, 0.4, 0.5, 0.5], modelRegion: [0.4, 0.4, 0.5, 0.5] },
-  ],
-  unresolved: ['Ø75 旁 3 mm 台阶朝哪边'],
-}
-
-const subagents = {
-  calls: [],
-  async startActivation(spec) {
-    this.calls.push(spec)
-    return { childId: 'c1', result: Promise.resolve({ structured, stopReason: 'stop' }), dispose: async () => {} }
-  },
-}
-const attachments = {
-  async saveImage() { return { id: 'att-1' } },
-}
-
-const ctx = fakeCtx({ subagents, attachments })
-apply(ctx, {})
-
-const sid = 'state-1'
-const agent = { id: sid, session: { id: sid } }
-
-// 1) 改几何：模型动作带出一张模型图 + 文档标识
-await ctx.emit('tools/execute', {
-  name: 'mcp__sw__model',
-  arguments: { action: 'build' },
-  agent,
-  signal: undefined,
-}, async () => ({
-  content: [{
-    type: 'text',
-    text: JSON.stringify({
-      status: 'ok',
-      designId: 'p2-housing',
-      changes: { document: { title: 'p2.SLDPRT', path: artifact } },
-      image: { path: modelPng },
-    }),
-  }],
+// qa verify（拆到 qa 组）→ failed；capture 一张当前图 → 提示不阻断，仍可交付
+await fire('tools/execute', execOf('mcp__sw__qa', { action: 'verify', designId }, sid), async () => okEnv({
+  status: 'failed',
+  changes: { checks: [{ name: '孔位', status: 'fail' }, { name: '外径', status: 'pass' }], unmeasured: [] },
 }))
-
-// 2) 交付被拦：会先送审
-const gate = await ctx.emit('tools/pre-execute', {
-  name: 'mcp__sw__deliver', arguments: {}, agent, signal: undefined,
-}, async () => ({ kind: 'allow' }))
-
-check('有差异时拒绝交付', gate?.kind === 'deny', gate?.kind)
-check('拒绝理由带版本标记', /modelRevision 1/.test(String(gate?.reason)), String(gate?.reason).slice(0, 120))
-check('拒绝理由带快照标识', /snap-1-/.test(String(gate?.reason)), String(gate?.reason).slice(0, 200))
-
-const file = join(root, 'review', 'runs.json')
-const store = JSON.parse(readFileSync(file, 'utf8'))
-const record = store.sessions[sid]
-check('状态盘写下来了', record !== undefined, Object.keys(store.sessions))
-check('阶段是 different', record.phase === 'different', record.phase)
-check('结论是 different', record.result === 'different', record.result)
-check('modelRevision 记下来了', record.modelRevision === 1, record.modelRevision)
-check('documentId 来自信封', record.documentId === artifact, record.documentId)
-check('snapshotId 由这一版图算出', typeof record.snapshotId === 'string' && record.snapshotId.startsWith('snap-1-'), record.snapshotId)
-check('observations 原样保存', record.observations.length === 2, record.observations.length)
-check('区域化坐标没被抹平', Array.isArray(record.observations[0].modelRegion) && record.observations[0].modelRegion.length === 4, record.observations[0])
-check('待辨识项保存', record.unresolved.length === 1, record.unresolved)
-check('派生差异清单可用', record.differences.length === 1 && /0\.11/.test(record.differences[0].region), record.differences)
-check('历史里有这一版', record.history.length === 1 && record.history[0].modelRevision === 1, record.history)
-
-// 3) 修好再交付：这次通过，并且交付成功后把工件指纹记到同一行
-subagents.startActivation = async function (spec) {
-  this.calls.push(spec)
-  return { childId: 'c2', result: Promise.resolve({ structured: { verdict: 'passed', confidence: 0.9, observations: [] }, stopReason: 'stop' }), dispose: async () => {} }
-}
-
-// 改一次几何（revision 2），图重新拍一张
-writeFileSync(modelPng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 1, 1, 1]))
-await ctx.emit('tools/execute', {
-  name: 'mcp__sw__model', arguments: { action: 'edit' }, agent, signal: undefined,
-}, async () => ({
-  content: [{ type: 'text', text: JSON.stringify({ status: 'ok', designId: 'p2-housing', image: { path: modelPng } }) }],
+await fire('tools/execute', execOf('mcp__sw__capture', { action: 'capture', designId }, sid), async () => okEnv({
+  artifacts: [{ kind: 'image', path: shot }],
 }))
+const withFailedVerify = await fire('tools/pre-execute', execOf('mcp__sw__deliver', { designId }, sid), allow)
+check('qa verify failed 是提示不阻断：有图仍放行', withFailedVerify?.kind === 'allow', withFailedVerify?.kind)
+check('宿主门听到了 qa verify（拆组后不再认旧 inspect 名）并能报 VERIFY_FAILED',
+  warnings.some((line) => line.includes('VERIFY_FAILED') && line.includes('孔位')), warnings.filter((line) => /VERIFY/.test(line)))
 
-const allow = await ctx.emit('tools/pre-execute', {
-  name: 'mcp__sw__deliver', arguments: {}, agent, signal: undefined,
-}, async () => ({ kind: 'allow' }))
-check('修好后放行', allow === undefined || allow?.kind !== 'deny', allow)
+// constraints 改尺寸（拆到 constraints 组）→ revision bump → 旧图失效
+const beforeConstraint = warnings.length
+await fire('tools/execute', execOf('mcp__sw__constraints', { action: 'dimensions', dimensionAction: 'edit', designId }, sid), async () => okEnv())
+const afterEdit = await fire('tools/pre-execute', execOf('mcp__sw__deliver', { designId }, sid), allow)
+check('constraints 改尺寸 → 旧 revision 的图失效，deliver 被 NO_CURRENT_VIEW 硬拦',
+  afterEdit?.kind === 'deny' && /NO_CURRENT_VIEW/.test(String(afterEdit.reason)), afterEdit?.kind)
+check('且旧 verify 被提示过期（VERIFY_NOT_RUN）',
+  warnings.slice(beforeConstraint).some((line) => line.includes('VERIFY_NOT_RUN')), warnings.slice(beforeConstraint))
 
-// 交付真的执行了：写下工件指纹
-await ctx.emit('tools/execute', {
-  name: 'mcp__sw__deliver', arguments: {}, agent, signal: undefined,
-}, async () => ({
-  content: [{
-    type: 'text',
-    text: JSON.stringify({
-      status: 'ok',
-      designId: 'p2-housing',
-      artifacts: [{ kind: 'sldprt', path: artifact }],
-    }),
-  }],
+// qa compare 出一张新图 + qa verify 通过（新 revision）→ 放行
+await fire('tools/execute', execOf('mcp__sw__qa', { action: 'compare', designId }, sid), async () => okEnv({
+  artifacts: [{ kind: 'image', path: cmp }],
 }))
+await fire('tools/execute', execOf('mcp__sw__qa', { action: 'verify', designId }, sid), async () => okEnv({
+  status: 'ok',
+  changes: { checks: [{ name: '孔位', status: 'pass' }, { name: '外径', status: 'pass' }], unmeasured: [] },
+}))
+const beforeFinal = warnings.length
+const fixed = await fire('tools/pre-execute', execOf('mcp__sw__deliver', { designId }, sid), allow)
+check('qa compare 的图能当当前 revision 证据；qa verify 通过后放行', fixed?.kind === 'allow', fixed?.kind)
+check('放行时不再有 VERIFY_* 提示', !warnings.slice(beforeFinal).some((line) => /VERIFY/.test(line)), warnings.slice(beforeFinal))
 
-const after = JSON.parse(readFileSync(file, 'utf8')).sessions[sid]
-check('通过后阶段是 passed', after.phase === 'passed', after.phase)
-check('交付后记下工件指纹', typeof after.artifactHash === 'string' && after.artifactHash.length === 16, after.artifactHash)
-const expected = createHash('sha256').update(readFileSync(artifact)).digest('hex').slice(0, 16)
-check('指纹与交付文件一致', after.artifactHash === expected, { got: after.artifactHash, expected })
-
-// 4) 再改几何：旧指纹必须失效
-await ctx.emit('tools/execute', {
-  name: 'mcp__sw__model', arguments: { action: 'edit' }, agent, signal: undefined,
-}, async () => ({ content: [{ type: 'text', text: JSON.stringify({ status: 'ok', designId: 'p2-housing' }) }] }))
-
-const stale = await ctx.emit('tools/pre-execute', {
-  name: 'mcp__sw__deliver', arguments: {}, agent, signal: undefined,
-}, async () => ({ kind: 'allow' }))
-check('改完几何旧结论作废（重新送审后仍按新结论判）', stale?.kind === 'deny' || stale === undefined, stale?.kind)
+// force:"manual" 逃生口写 bypass.jsonl（2.0.0 唯一的「审查状态盘」旁路留痕）
+await fire('tools/execute', execOf('mcp__sw__constraints', { action: 'dimensions', dimensionAction: 'edit', designId }, sid), async () => okEnv())
+const forced = await fire('tools/pre-execute', execOf('mcp__sw__deliver', { designId, force: 'manual', reason: '状态回归：门禁不可达' }, sid), allow)
+check('force:"manual" 在没有当前图时放行', forced?.kind === 'allow', forced?.kind)
+const bypassPath = join(dataDir, 'review', 'bypass.jsonl')
+const bypass = existsSync(bypassPath) ? readFileSync(bypassPath, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []
+check('bypass.jsonl 有这笔 force 留痕（source=review-gate，带 reason）',
+  bypass.some((line) => line.source === 'review-gate' && line.designId === designId && line.reason === '状态回归：门禁不可达'),
+  bypass.at(-1))
+check('2.0.0 不再产生 review/runs.json', !existsSync(join(dataDir, 'review', 'runs.json')))
 
 rmSync(root, { recursive: true, force: true })
-process.env.SW_MCP_DATA = undefined
 
 console.log(`\n${passed} passed, ${failures.length} failed`)
 if (failures.length > 0) {

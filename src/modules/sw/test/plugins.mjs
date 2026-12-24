@@ -16,6 +16,8 @@ import { pathToFileURL } from 'node:url'
 import { repoRoot } from './lib/mcp.mjs'
 import { readFileSync } from 'node:fs'
 const readPlugin = readFileSync(join(repoRoot, 'preset', 'restrict-tools.js'), 'utf8')
+// 重入守卫（busy）在 2.0.0 已下沉到共享 preset-surface.js；插件本身只做委托。
+const readSharedRestrictor = readFileSync(join(repoRoot, '..', '..', 'shared', 'preset-surface.js'), 'utf8')
 
 let passed = 0
 const failures = []
@@ -75,12 +77,19 @@ async function load(file) {
   // 复刻 bili 异步注册的时序：一开始只有一部分名字存在，之后全部就位。
   const attempts = []
   let registered = false
+  // 严格按「本次请求的 deny 里尚未注册的名字」报错（C8）：假 restrict 若反复
+  // 报已经被剔除的名字，共享 restrictor 会合理地判定无进展；那就是这个假宿主
+  // 自己在制造死循环，而不是产品缺陷。文案用 DSH 0.3.0-rc.4 的
+  // `unknown inherited tool(s)`，同时覆盖共享解析器的新文案。
   const restrict = ({ deny }) => {
     attempts.push([...deny])
     if (!registered) {
-      throw new Error(
-        'tools.restrict() names unknown global tool "acp_status", "decompress"; known global tools: compress, read',
-      )
+      const unknown = deny.filter((name) => name === 'acp_status' || name === 'decompress')
+      if (unknown.length > 0) {
+        throw new Error(
+          `tools.restrict() names unknown inherited tool${unknown.length > 1 ? 's' : ''} ${unknown.map((name) => `"${name}"`).join(', ')}; known inherited tools: compress, read`,
+        )
+      }
     }
     return () => {}
   }
@@ -123,13 +132,15 @@ async function load(file) {
     events: ['agent/created', 'tools/change', 'session/event'].filter((e) => ctx.has(e)),
   })
 
-  // 全未知的极端情况：一次都没遮住，但这不算失败，等下一次重扫
+  // 全未知的极端情况：一次都没遮住，但这不算失败，等下一次重扫。
+  // 这里故意让错误在收到收窄后的 deny 时仍反复点名上一轮已剔除的四个名字，
+  // 验证共享 restrictor 的 no-progress 守卫会停下（C8），而不是无限重试。
   const attempts2 = []
   let ready = false
   const restrict2 = ({ deny }) => {
     attempts2.push([...deny])
     if (!ready) {
-      throw new Error('tools.restrict() names unknown global tool "acp_status", "acp_cache", "decompress", "search_context"; known global tools: compress')
+      throw new Error('tools.restrict() names unknown inherited tools "acp_status", "acp_cache", "decompress", "search_context"; known inherited tools: compress')
     }
     return () => {}
   }
@@ -138,7 +149,11 @@ async function load(file) {
   const beforeRetry = attempts2.length
   ready = true
   ctx2.emit('agent/created')
-  check('有防重入守卫（tools.restrict 会同步发 tools/change，没有它会递归到栈溢出）', /busy/.test(readPlugin), { hasGuard: /busy/.test(readPlugin) })
+  check(
+    '有防重入守卫（tools.restrict 会同步发 tools/change，没有它会递归到栈溢出）',
+    /busy/.test(readSharedRestrictor) && /createToolRestrictor/.test(readPlugin),
+    { hasGuard: /busy/.test(readSharedRestrictor), delegates: /createToolRestrictor/.test(readPlugin) },
+  )
   check('重入被挡住：每条路径的 restrict 调用次数是有限个位数', attempts2.length <= 8 && attempts.length <= 8,
     { first: attempts.length, second: attempts2.length })
   check('第一次全未知不会把名字永久剔除；重扫能真的遮住', attempts2.length > beforeRetry && attempts2.at(-1).length === ptcDenySize, {

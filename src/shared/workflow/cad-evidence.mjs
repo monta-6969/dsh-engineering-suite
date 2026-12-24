@@ -7,6 +7,24 @@ const positive = v => Number.isFinite(v) && v > 0
 const nonNegative = v => Number.isFinite(v) && v >= 0
 const count = v => Number.isSafeInteger(v) && v > 0
 
+// 强制指标必须有可机检的验收合同。当前装配回读的 travel 只承载 mm/deg/° 的位移量；
+// 其它单位（N、rpm、mm/s…）没有可靠的实测通道，必须显式改为非强制或人工确认，
+// 不能因为“不在白名单”就被静默跳过。
+export const METRIC_UNITS = ['mm', 'deg', '°']
+
+export function metricContractProblem(m) {
+  if (!m || typeof m !== 'object') return '不是对象'
+  if (typeof m.id !== 'string' || !m.id.trim()) return '缺少 id'
+  if (!Number.isFinite(m.target)) return '缺少有限数字 target'
+  if (typeof m.unit !== 'string' || !METRIC_UNITS.includes(m.unit)) {
+    return `单位 ${JSON.stringify(m.unit)} 不在可自动验收范围 (${METRIC_UNITS.join('/')})`
+  }
+  if (m.tolerance != null && (!Number.isFinite(m.tolerance) || m.tolerance < 0)) {
+    return 'tolerance 必须是非负有限数字'
+  }
+  return null
+}
+
 /** 禁止核对文件哈希：产物核验仅认存在性、非空字节数与修改时间戳（mtimeMs）。 */
 export function fileStamp(file) {
   const info = fs.statSync(file)
@@ -116,9 +134,11 @@ function checkReadings(spec, item, part, v) {
     seen.add(m.id)
   }
   for (const m of spec.requirements?.metrics || []) {
-    if (!m.mandatory || !Number.isFinite(m.target) || !['mm', 'deg', '°'].includes(m.unit)) continue
+    if (!m.mandatory) continue
+    const problem = metricContractProblem(m)
+    if (problem) throw new Error(`强制验收项 ${m.id || '?'} 无法自动验收: ${problem}`)
     const row = v.travel.find(r => r.id === m.id)
-    if (!row || row.unit !== m.unit || !nonNegative(m.tolerance ?? 0) ||
+    if (!row || row.unit !== m.unit ||
         Math.abs(row.actual - m.target) > (m.tolerance ?? 0) + 1e-9) throw new Error('缺测或超差 ' + m.id)
   }
 }

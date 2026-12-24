@@ -716,24 +716,47 @@ namespace SwMcp
         /// whole BMP-to-PNG detail inside the one process that already has GDI+.</summary>
         public static string RenderTo(IModelDoc2 doc, string path, int width, int height)
         {
-            string ext = (Path.GetExtension(path) ?? "").ToLowerInvariant();
-            if (ext != ".png") return doc.SaveBMP(path, width, height) ? path : null;
-
-            string temp = Path.Combine(Path.GetDirectoryName(path) ?? ".",
-                Path.GetFileNameWithoutExtension(path) + ".tmp.bmp");
+            OutputFiles.EnsureParent(path);
+            bool png = string.Equals(Path.GetExtension(path), ".png", StringComparison.OrdinalIgnoreCase);
+            // A fresh sibling prevents a stale image from passing a zero-write check.
+            string temp = Path.Combine(Path.GetDirectoryName(path) ?? ".", Path.GetRandomFileName() + ".bmp");
+            string stage = "SaveBMP";
+            var detail = Json.Dict("path", path, "bmpPath", temp, "width", width, "height", height, "stage", stage);
             try
             {
-                if (!doc.SaveBMP(temp, width, height)) return null;
-                using (Bitmap loaded = new Bitmap(temp))
+                bool returned = doc.SaveBMP(temp, width, height);
+                detail["saveBmpReturned"] = returned;
+                long bytes = File.Exists(temp) ? new FileInfo(temp).Length : 0;
+                detail["bmpBytes"] = bytes;
+                if (!returned || bytes == 0)
+                    throw new BridgeError("CAPTURE_FAILED",
+                        (returned ? "SaveBMP wrote no bytes: " : "SaveBMP returned false: ") + temp, detail);
+
+                stage = png ? "PNG" : "BMP";
+                if (png)
                 {
-                    Bitmap canvas = new Bitmap(loaded.Width, loaded.Height,
-                        System.Drawing.Imaging.PixelFormat.Format24bppRgb);
-                    using (Graphics copy = Graphics.FromImage(canvas))
-                        copy.DrawImageUnscaled(loaded, 0, 0);
-                    using (canvas)
+                    using (Bitmap loaded = new Bitmap(temp))
+                    using (Bitmap canvas = new Bitmap(loaded.Width, loaded.Height,
+                        System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+                    {
+                        using (Graphics copy = Graphics.FromImage(canvas))
+                            copy.DrawImageUnscaled(loaded, 0, 0);
                         canvas.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+                    }
                 }
+                else File.Copy(temp, path, true);
+                if (!File.Exists(path) || new FileInfo(path).Length == 0)
+                    throw new IOException("Output image is empty");
                 return path;
+            }
+            catch (BridgeError) { throw; }
+            catch (COMException) { throw; } // Program preserves HRESULT and blocking-dialog diagnostics.
+            catch (Exception ex)
+            {
+                detail["stage"] = stage;
+                detail["exception"] = ex.GetType().Name;
+                detail["hresult"] = "0x" + ex.HResult.ToString("X8");
+                throw new BridgeError("CAPTURE_FAILED", stage + " failed (" + path + "): " + ex.Message, detail);
             }
             finally
             {

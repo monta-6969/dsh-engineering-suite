@@ -11,6 +11,7 @@
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import { liveDesignIds, readLiveRecord } from './review-live.mjs'
+import { toolBaseName } from './live-actions.mjs'
 
 // ------------------------------------------------------------------ F3 designId
 
@@ -57,16 +58,72 @@ export const SAVE_MEMBERS = new Set(['saveas', 'saveas2', 'saveas3', 'saveas4', 
 
 /** 调用是不是「绕过 deliver 的存盘/导出」。是则返回描述，否则 null。
  *
- *  覆盖四条实测出过事的路径：
+ *  覆盖实测出过事的路径：
  *    · job action="submit" op=save/export（096f18c3 用了 5 次）
- *    · model action="invoke" target=doc member=SaveAs4（8d1c3adf）
- *    · model action="invoke" target=extension member=SaveAs（a00b4504）
+ *    · model / advanced_api action="invoke" target=doc member=SaveAs4（8d1c3adf）
+ *    · model / advanced_api action="invoke" target=extension member=SaveAs（a00b4504）
+ *    · advanced_api action="object" objectAction="call" member=SaveAs*（2.0.0 底层对象调用）
+ *    · model / advanced_api action="batch" 里的 save/export/SaveAs* 反射调用
  *    · task action="run" 里某个 task 的 op=save/export（同一条后门的批量写法）
+ *
+ *  2.0.0 把 invoke/object/batch 从 model 拆到了 advanced_api；旧实现只认
+ *  `/(^|__)model$/`，于是 advanced_api 的 SaveAs/export 整类绕过 F4 交付门。
+ *  这里按真实工具名（model | advanced_api）共用同一套判定，path 记实际工具名。
  */
+function classifyModelLikeSaveCall(tool, args) {
+  if (args.action === 'invoke') {
+    const member = String(args.member ?? '')
+    if (!SAVE_MEMBERS.has(member.toLowerCase())) return null
+    return {
+      path: `${tool}.invoke`,
+      op: member,
+      designId: resolveDesignId(args.designId),
+      detail: { member, target: args.target ?? null },
+    }
+  }
+  if (args.action === 'object') {
+    const objectAction = typeof args.objectAction === 'string' ? args.objectAction : 'get'
+    const member = String(args.member ?? '')
+    if (objectAction !== 'call' || !SAVE_MEMBERS.has(member.toLowerCase())) return null
+    return {
+      path: `${tool}.object`,
+      op: member,
+      designId: resolveDesignId(args.designId),
+      detail: { member, target: args.target ?? null, objectAction },
+    }
+  }
+  if (args.action === 'batch') {
+    const ops = Array.isArray(args.ops) ? args.ops : []
+    const saveSteps = []
+    for (const [index, step] of ops.entries()) {
+      const params = step?.args !== null && typeof step?.args === 'object' ? step.args : {}
+      // The bridge reads flattened argument keys case-insensitively.
+      const fields = new Map(Object.entries(params).map(([key, value]) => [key.toLowerCase(), value]))
+      const member = String(fields.get('member') ?? '')
+      // 批处理里的 object 步骤走桥接器的扁平字段：action / objectAction 两种写法都认。
+      const objectCall = step?.op === 'object'
+        && (fields.get('action') === 'call' || fields.get('objectaction') === 'call')
+      const reflectiveSave = (step?.op === 'invoke' || objectCall) && SAVE_MEMBERS.has(member.toLowerCase())
+      if (!SAVE_OPS.has(step?.op) && !reflectiveSave) continue
+      const designId = resolveDesignId(fields.has('designid') ? fields.get('designid') : args.designId)
+      saveSteps.push({ index, op: reflectiveSave ? member : step.op, designId })
+    }
+    if (saveSteps.length === 0) return null
+    return {
+      path: `${tool}.batch`,
+      op: saveSteps.map((step) => step.op).join(','),
+      designId: saveSteps[0].designId,
+      detail: { steps: saveSteps },
+    }
+  }
+  return null
+}
+
 export function classifySaveCall(toolName, args) {
   if (args === null || typeof args !== 'object') return null
   const tool = String(toolName ?? '')
-  if (/(^|__)job$/.test(tool) && args.action === 'submit') {
+  const base = toolBaseName(tool)
+  if (base === 'job' && args.action === 'submit') {
     const op = String(args.op ?? '')
     if (!SAVE_OPS.has(op)) return null
     return {
@@ -76,7 +133,7 @@ export function classifySaveCall(toolName, args) {
       detail: { op, args: args.args ?? null },
     }
   }
-  if (/(^|__)task$/.test(tool) && args.action !== 'validate') {
+  if (base === 'task' && args.action !== 'validate') {
     const tasks = Array.isArray(args.tasks) ? args.tasks : []
     const hits = tasks
       .filter((task) => SAVE_OPS.has(String(task?.op ?? '')))
@@ -90,38 +147,7 @@ export function classifySaveCall(toolName, args) {
       detail: { tasks: hits },
     }
   }
-  if (/(^|__)model$/.test(tool) && args.action === 'invoke') {
-    const member = String(args.member ?? '')
-    if (!SAVE_MEMBERS.has(member.toLowerCase())) return null
-    return {
-      path: 'model.invoke',
-      op: member,
-      designId: resolveDesignId(args.designId),
-      detail: { member, target: args.target ?? null },
-    }
-  }
-  if (/(^|__)model$/.test(tool) && args.action === 'batch') {
-    const ops = Array.isArray(args.ops) ? args.ops : []
-    const saveSteps = []
-    for (const [index, step] of ops.entries()) {
-      const params = step?.args ?? {}
-      // The bridge reads flattened argument keys case-insensitively.
-      const fields = new Map(Object.entries(params).map(([key, value]) => [key.toLowerCase(), value]))
-      const member = String(fields.get('member') ?? '')
-      const reflectiveSave = (step?.op === 'invoke' || (step?.op === 'object' && fields.get('action') === 'call'))
-        && SAVE_MEMBERS.has(member.toLowerCase())
-      if (!SAVE_OPS.has(step?.op) && !reflectiveSave) continue
-      const designId = resolveDesignId(fields.has('designid') ? fields.get('designid') : args.designId)
-      saveSteps.push({ index, op: reflectiveSave ? member : step.op, designId })
-    }
-    if (saveSteps.length === 0) return null
-    return {
-      path: 'model.batch',
-      op: saveSteps.map((step) => step.op).join(','),
-      designId: saveSteps[0].designId,
-      detail: { steps: saveSteps },
-    }
-  }
+  if (base === 'model' || base === 'advanced_api') return classifyModelLikeSaveCall(base, args)
   return null
 }
 
@@ -144,7 +170,7 @@ export function gateBypassRefused({ designId, call, record }) {
     `GATE_BYPASS_REFUSED: 只有 deliver 能写文件。${call.op}（${call.path}）是绕门路径：`
       + `designId=${designId ?? '(未给)'}，当前 revision ${revision ?? '(未知)'}，`
       + `最近一次通过的交付审查是 ${approvedAt ?? '无'}。`
-      + ' 正常做法：先用 inspect action="review" 看这一单审到哪一步（它只回放不审），'
+      + ' 正常做法：先用 qa action="review" 看这一单审到哪一步（它只回放 live 事实、不审），'
       + '然后先 capture 一张模型图，再 deliver（交付检查会在那一刻核对这一版（不调用模型））；'
       + ' 交付通过后再导出需要别的格式。确实要救场（门禁本身坏了）就在这次调用里加 '
       + 'force:"manual"，并在汇报里写明为什么，这一笔会记进 review/bypass.jsonl。',
@@ -192,7 +218,7 @@ export function appendBypass({ dataDir, designId, op, clientId, reason, tool, de
 export function checkSavePath({ dataDir, clientId, toolName, args }) {
   const call = classifySaveCall(toolName, args)
   if (call === null) return { ok: true, bypassed: false }
-  const designIds = call.path === 'model.batch'
+  const designIds = Array.isArray(call.detail?.steps)
     ? [...new Set(call.detail.steps.map((step) => step.designId))]
     : [call.designId]
   if (designIds.some((id) => typeof id !== 'string' || id.length === 0)) {

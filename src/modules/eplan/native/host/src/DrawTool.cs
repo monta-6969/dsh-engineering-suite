@@ -21,6 +21,8 @@ namespace EplanMcpHost
                 throw new HostException("BAD_ARGUMENT", "items 必须是非空数组。");
 
             Page page = Context.FindPage(pageName, args["project"].AsString(null));
+            // C-12：写保护只在写路径（dryRun 不落盘，放行）。
+            if (!dryRun) Context.RequireWritable(page.Project);
 
             JsonValue result = JsonValue.NewObject();
             result.Set("page", page.Name);

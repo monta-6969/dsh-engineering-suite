@@ -233,6 +233,32 @@ function putLock(page, owner, at = new Date().toISOString()) {
 
 const mine = await callJson('workspace', { action: 'claim', project: 'stub', page: '=STUB/1' })
 check('自己的会话可以占位', mine.claimed === true)
+// C-4：省略 owner 记成当前进程，而不是 "unknown"；自己 claim 的页自己可写。
+check('省略 owner 记成当前进程 mcp:<pid>', String(mine.owner ?? '').startsWith('mcp:'), String(mine.owner))
+const selfEdit = await callJson('page_edit', {
+  action: 'set_properties',
+  project: 'stub',
+  page: '=STUB/1',
+  set: { PAGE_COUNTER: '1' },
+})
+check('自己 claim 的页自己可写（不再 CLAIMED 自锁）', selfEdit?.values?.PAGE_COUNTER === '1', JSON.stringify(selfEdit ?? {}).slice(0, 80))
+
+// C-17.10：只读的 set_properties{get} 不占位、不续期、也不被别人的占位挡住。
+putLock('=STUB/1', 'other-session')
+let readBlocked = null
+let readBack = null
+try {
+  readBack = await callJson('page_edit', {
+    action: 'set_properties',
+    project: 'stub',
+    page: '=STUB/1',
+    get: ['PAGE_COUNTER'],
+  })
+} catch (error) {
+  readBlocked = error
+}
+check('只读 get 不被别人的占位挡住', !readBlocked && readBack?.values?.PAGE_COUNTER === '1', readBlocked?.message?.slice(0, 60))
+check('只读 get 不改占位归属', JSON.parse(readFileSync(lockFile, 'utf8')).pages?.['=STUB/1']?.owner === 'other-session')
 
 putLock('=STUB/1', 'other-session')
 let blocked = null
@@ -242,17 +268,19 @@ try {
     project: 'stub',
     page: '=STUB/1',
     get: ['PAGE_COUNTER'],
+    set: { PAGE_COUNTER: '2' },
   })
 } catch (error) {
   blocked = error
 }
-check('别人占着时 page_edit 被 CLAIMED 挡住', blocked?.code === 'CLAIMED', blocked?.message?.slice(0, 60))
+check('别人占着时写操作被 CLAIMED 挡住', blocked?.code === 'CLAIMED', blocked?.message?.slice(0, 60))
 
 const forced = await callJson('page_edit', {
   action: 'set_properties',
   project: 'stub',
   page: '=STUB/1',
   get: ['PAGE_COUNTER'],
+  set: { PAGE_COUNTER: '1' },
   force: true,
 })
 check('force:true 可以接手', forced?.values?.PAGE_COUNTER === '1')
@@ -283,13 +311,13 @@ check('force 删除成功', removed?.deleted === true)
 const plan = await callJson('workspace', { action: 'plan_get', project: 'stub' })
 check('删页后占位自动释放', Object.keys(plan?.locks ?? {}).length === 0, JSON.stringify(plan?.locks ?? {}))
 
-// 旧占位（超过 20 分钟守护窗口）不该再挡人。
+// 旧占位（超过 20 分钟守护窗口）不该再挡人。要用**写操作**验证写入门（get-only 本来就不受挡）。
 putLock('=STUB/9', 'gone', new Date(Date.now() - 2 * 3600 * 1000).toISOString())
 const stale = await callJson('page_edit', {
   action: 'set_properties',
   project: 'stub',
   page: '=STUB/9',
-  get: ['PAGE_COUNTER'],
+  set: { PAGE_COUNTER: '1' },
 })
 check('两小时前的旧占位不挡路', stale?.values?.PAGE_COUNTER === '1')
 check('接手旧占位有记录', stale?.claim?.tookOverFrom === 'gone')

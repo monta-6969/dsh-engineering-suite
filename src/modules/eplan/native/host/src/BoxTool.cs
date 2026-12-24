@@ -20,6 +20,8 @@ namespace EplanMcpHost
         public static JsonValue Run(JsonValue args)
         {
             Page page = Context.FindPage(args["page"].AsString(null), args["project"].AsString(null));
+            // C-12：写保护只在写路径（dryRun 不落盘，放行）。
+            if (!args["dryRun"].AsBool(false)) Context.RequireWritable(page.Project);
             PointD from = Context.Point(args["from"], "from");
             PointD to = Context.Point(args["to"], "to");
             string color = args["color"].AsString("yellow");

@@ -210,7 +210,11 @@ if (!VIDEO) {
     check('不再把英文报错甩给用户', !textOf(broken).includes('Prepare the local speech'))
 
     // 同一缓存、引擎修好：命中缓存也要重转，不能让一次失败永久缓存。
+    // 审计 C-16：前面的真实 buildDigest 已经把 fake enginePhase 推到 ready；
+    // 这里要验证的是「引擎还没就绪 → prepare 再 transcribe」，所以先重置为 unprepared，
+    // 否则断言的是测试自己的状态泄漏（ensureSpeechReady 看到 ready 不再 prepare 才是对的）。
     speechCalls.length = 0
+    enginePhase = 'unprepared'
     const healed = await buildDigest(withSpeech(speechService), spoken, { workRoot: brokenRoot })
     check('失败过的缓存命中时重转', /讲解：\d+ 段/.test(textOf(healed)), (textOf(healed).match(/讲解：[^\n]*/) ?? [''])[0])
     check('先 prepare 再 transcribe', speechCalls[0] === 'prepare:fake-local' && speechCalls[1] === 'transcribe:ready', speechCalls.join(' '))

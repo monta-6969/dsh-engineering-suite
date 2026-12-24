@@ -9,7 +9,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { commitFile, snapshot } from './file-commit.mjs';
-import { evidenceFor, fileStamp, getTarget, sameStamp, targetPath, validateEvidence, verifyItem } from './cad-evidence.mjs';
+import { evidenceFor, fileStamp, getTarget, metricContractProblem, sameStamp, targetPath, validateEvidence, verifyItem } from './cad-evidence.mjs';
 export { evidenceFor, verifyItem };
 import fs from 'node:fs';
 import os from 'node:os';
@@ -186,9 +186,24 @@ export function checkSpec(spec, opts = {}) {
     if (!partIds.has(e.partId)) errors.push(`电气条目 ${e.id} 关联零件 ${e.partId} 不在 parts 中`);
   }
 
+  // 逐项闭环：一项已验收装配不能把别的强制指标一起“消警告”。只有该装配的
+  // verify.travel 里确实按 id/单位/公差记录了该指标，才认为它已实测闭环。
+  const verifiedAssemblies = (spec.assemblies || []).filter((a) => a.status === 'verified');
   for (const m of spec.requirements?.metrics || []) {
-    if (m.mandatory && !spec.assemblies?.some((a) => a.status === 'verified')) {
-      warnings.push(`强制验收项 ${m.id} (${m.text}) 尚未经已验证总装闭环`);
+    if (!m.mandatory) continue;
+    const problem = metricContractProblem(m);
+    if (problem) {
+      errors.push(`强制验收项 ${m.id || '?'} 无法自动验收: ${problem}`);
+      continue;
+    }
+    const closed = verifiedAssemblies.some((a) => {
+      const rows = Array.isArray(a.verify?.travel) ? a.verify.travel : [];
+      const row = rows.find((r) => r?.id === m.id && r.unit === m.unit);
+      return Boolean(row) && Number.isFinite(row.actual) &&
+        Math.abs(row.actual - m.target) <= (m.tolerance ?? 0) + 1e-9;
+    });
+    if (!closed) {
+      warnings.push(`强制验收项 ${m.id} (${m.text}) 尚未在任何已验证装配里按 ${m.target}±${m.tolerance ?? 0} ${m.unit} 实测闭环`);
     }
   }
 
@@ -567,11 +582,58 @@ function parseCli(argv) {
   return { cmd, pos, flags };
 }
 
-function findDshm(specDir) {
-  const which = spawnSync('where.exe', ['dshm'], { encoding: 'utf8' });
-  if (which.status === 0 && which.stdout.trim()) return which.stdout.trim().split(/\r?\n/)[0];
-  const fallback = path.resolve(__dirname, '..', '..', 'dsh插件', 'dsh-codex 桥接', '启动.cmd');
-  if (fs.existsSync(fallback)) return fallback;
+function whereDshm() {
+  try {
+    const which = spawnSync('where.exe', ['dshm'], { encoding: 'utf8', windowsHide: true });
+    if (which.status === 0 && which.stdout) {
+      return which.stdout.trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    }
+  } catch { /* non-Windows / where.exe missing: fall through to the sibling fallback */ }
+  return [];
+}
+
+/**
+ * 判断一个 dshm 候选是否真的可用。普通 exe 只验存在；.cmd/.bat 包装器还要求其中
+ * 引用的本机脚本/可执行文件实际存在（例如 WindowsApps\dshm.cmd 可能指向已删掉的
+ * ...\dsh-codex 桥接\local\dsh.mjs）。无法解析的包装器不误杀。
+ */
+export function isUsableLauncher(file) {
+  if (typeof file !== 'string' || !file.trim()) return false;
+  try {
+    if (!fs.statSync(file).isFile()) return false;
+    if (!/\.(cmd|bat)$/i.test(file)) return true;
+    const baseDir = path.dirname(path.resolve(file));
+    const text = fs.readFileSync(file, 'utf8').replace(/%~dp0\\?/gi, baseDir + path.sep);
+    const refs = new Set();
+    for (const pattern of [/"([^"\r\n]+\.(?:m?js|cjs|exe))"/gi, /(?:^|[\s=])([A-Za-z]:[\\/][^\r\n"']*?\.(?:m?js|cjs|exe))(?=\s|$|&|\|)/gim]) {
+      for (const match of text.matchAll(pattern)) {
+        const ref = match[1].trim();
+        if (ref && !/%[^%]+%/.test(ref) && path.isAbsolute(ref)) refs.add(ref);
+      }
+    }
+    // 只约束能识别的目标；包装器里的 PATH 命令或动态变量无法离线验证，保留可用。
+    return [...refs].every((ref) => fs.existsSync(ref));
+  } catch { return false; }
+}
+
+/** 仓库开发态的回退启动器：<repo>/../dsh-codex 桥接/启动.cmd（即 dsh插件 下与仓库同级）。 */
+export function dshmFallbackPaths(moduleDir = __dirname) {
+  return [path.resolve(moduleDir, '..', '..', '..', '..', 'dsh-codex 桥接', '启动.cmd')];
+}
+
+/**
+ * 解析 dshm：DSHM_PATH（显式覆盖，必须是可用启动器）→ PATH 中 where 命中的可用项
+ * → 同级 dsh-codex 桥接/启动.cmd。返回 null 表示没有可用启动器。
+ */
+export function findDshm(specDir, options = {}) {
+  const env = options.env ?? process.env;
+  const usable = options.isUsable ?? isUsableLauncher;
+  const explicit = typeof env.DSHM_PATH === 'string' ? env.DSHM_PATH.trim() : '';
+  if (explicit) return usable(explicit) ? explicit : null;
+  const found = (typeof options.where === 'function' ? options.where() : whereDshm()) || [];
+  for (const candidate of found) if (usable(candidate)) return candidate;
+  const fallbacks = Array.isArray(options.fallbackPaths) ? options.fallbackPaths : dshmFallbackPaths();
+  for (const candidate of fallbacks) if (usable(candidate)) return candidate;
   return null;
 }
 
@@ -673,7 +735,7 @@ function main() {
     if (flags.dispatch) {
       const dshm = findDshm(path.dirname(specPath));
       if (!dshm) {
-        console.error('未找到 dshm 或 启动.cmd，无法自动派遣。');
+        console.error('未找到可用的 dshm（PATH 包装器需指向存在的脚本；可用 DSHM_PATH 指定启动器），无法自动派遣。');
         process.exit(1);
       }
       const safeId = String(task.item.id || 'task').replace(/[^A-Za-z0-9_-]+/g, '-');

@@ -101,19 +101,15 @@ function displaySchema(jsonSchema, validate = (value) => ({ value })) {
 }
 
 export function reviewInspectSchema(zodSchema) {
-  const relationAction = {
-    type: 'string', enum: ['list', 'add', 'remove', 'edit', 'infer', 'apply', 'clear'],
-    description: 'relations 子动作；只读实例只放行 list/infer，写子动作在进入桥接器之前以 READ_ONLY_TOOLSET 拒。',
-  }
-  const dimensionAction = {
-    type: 'string', enum: ['list', 'add', 'edit', 'remove'],
-    description: 'dimensions 子动作；只读实例只放行 list，其余以 READ_ONLY_TOOLSET 拒。',
-  }
+  // 2.0.0 工具面拆分后，SW_MCP_TOOLS=inspect（只读审查通道）实例里注册的 inspect
+  // 只拥有 inspect 组的六个只读 action。旧展示 schema 还列着已迁到 constraints / qa
+  // 的 relations / dimensions / verify / review 等 action —— 模型照着调只会撞 zod
+  // 校验（「广告里有、实际不认」）。这里按真实分组收窄；只读实例想读关系，必须显式
+  // 把 constraints 加进白名单（写子动作仍由 readOnlyWriteAttempt 在桥接器之前拒）。
   return displaySchema(object({
-    action: choice('model', 'faces', 'bodies', 'assembly', 'sketch', 'relations', 'dimensions', 'measure', 'review', 'evidence'),
+    action: choice('model', 'faces', 'bodies', 'sketch', 'figure', 'measure'),
     designId: STR, sketch: STR, format: choice('tree', 'geometry', 'both'),
-    relationAction, dimensionAction,
-    measure: MAP, documentPath: STR,
+    limit: NUM, measure: MAP, figure: MAP, includeImage: BOOL, imagePath: STR,
   }, [], true), zodSchema['~standard'].validate)
 }
 

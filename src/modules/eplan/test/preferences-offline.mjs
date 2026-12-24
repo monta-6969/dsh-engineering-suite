@@ -116,20 +116,30 @@ try {
   check('plan_put 写入两页', false, error.message)
 }
 
-// 4) 页锁：第二个人认领同一页要失败
+// 4) 页锁：第二个会话（另一个进程）认领同一页要失败。
+//    2026 审计 C-4：归属按**进程**识别（by = mcp:<pid>），owner 只是显示标签。
+//    所以这里用一份「别的进程留下的锁」来模拟第二个人，而不是在同一个 server 里换 owner 字符串。
+const locksFile = join(scratch, 'eplan-mcp', 'projects', 'offline-test', 'lock.json')
 try {
   const first = JSON.parse(await callTool('workspace', { action: 'claim', project: 'offline-test', page: '=T/1', owner: 'session-a' }))
   check('第一人认领成功', first.claimed === true)
+  // 同一个会话（同一个 server 进程）再次 claim 只是续期 / 换显示名，不该被自己挡住。
+  const again = JSON.parse(await callTool('workspace', { action: 'claim', project: 'offline-test', page: '=T/1' }))
+  check('同一会话再次 claim 不被自己挡住', again.claimed === true && String(again.owner).startsWith('mcp:'), String(again.owner))
+  // 模拟另一个进程：owner 是 session-b，by 是别的 pid。
+  writeFileSync(locksFile, JSON.stringify({
+    updatedAt: new Date().toISOString(),
+    pages: { '=T/1': { owner: 'session-b', at: new Date().toISOString(), by: 'mcp:999999' } },
+  }), 'utf8')
   let blocked = false
   try {
     await callTool('workspace', { action: 'claim', project: 'offline-test', page: '=T/1', owner: 'session-b' })
   } catch {
     blocked = true
   }
-  check('第二人认领同一页被拒', blocked)
+  check('第二人（另一个进程）认领同一页被拒', blocked)
   const released = JSON.parse(await callTool('workspace', { action: 'release', project: 'offline-test', page: '=T/1' }))
   check('release 释放成功', released.released === true)
-  const locksFile = join(scratch, 'eplan-mcp', 'projects', 'offline-test', 'lock.json')
   check('锁文件落在项目目录', existsSync(locksFile), locksFile)
 } catch (error) {
   check('第一人认领成功', false, error.message)

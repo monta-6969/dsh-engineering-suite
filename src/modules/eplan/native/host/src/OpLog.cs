@@ -19,7 +19,9 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using Eplan.EplApi.Base;
 using Eplan.EplApi.DataModel;
+using Eplan.EplApi.DataModel.MasterData;
 using EplanMcp;
 
 namespace EplanMcpHost
@@ -157,6 +159,64 @@ namespace EplanMcpHost
             return result;
         }
 
+        /// <summary>把 undo 记录里的 objectId / 类型 / 符号 / 名称 / 位置读成指纹。</summary>
+        private static UndoFingerprint FingerprintFromUndo(JsonValue undo)
+        {
+            UndoFingerprint fingerprint = new UndoFingerprint();
+            fingerprint.ObjectId = undo["objectId"].AsString(null);
+            fingerprint.TypeName = undo["type"].AsString(null);
+            fingerprint.Name = undo["name"].AsString(null);
+            fingerprint.Symbol = undo["symbol"].AsString(null);
+            JsonValue location = undo["location"];
+            if (location != null && location.IsArray && location.Count >= 2)
+            {
+                double x = location[0].AsDouble(double.NaN);
+                double y = location[1].AsDouble(double.NaN);
+                if (!double.IsNaN(x) && !double.IsNaN(y))
+                {
+                    fingerprint.HasLocation = true;
+                    fingerprint.X = x;
+                    fingerprint.Y = y;
+                }
+            }
+            return fingerprint;
+        }
+
+        /// <summary>把页上的一个 Placement 读成回退候选指纹（只读，不改任何东西）。</summary>
+        private static UndoCandidate CandidateFromPlacement(Placement placement)
+        {
+            UndoCandidate candidate = new UndoCandidate();
+            try { candidate.ObjectId = placement.ObjectIdentifier.ToString(); } catch { }
+            candidate.TypeName = placement.GetType().Name;
+
+            Function function = placement as Function;
+            if (function != null)
+            {
+                try { candidate.Name = function.Name; } catch { }
+            }
+
+            SymbolReference reference = placement as SymbolReference;
+            if (reference != null)
+            {
+                try
+                {
+                    SymbolVariant variant = reference.SymbolVariant;
+                    if (variant != null) candidate.Symbol = variant.SymbolName;
+                }
+                catch { }
+            }
+
+            try
+            {
+                PointD location = placement.Location;
+                candidate.HasLocation = true;
+                candidate.X = location.X;
+                candidate.Y = location.Y;
+            }
+            catch { }
+            return candidate;
+        }
+
         /// <summary>撤回一次操作。参数：operation_id。</summary>
         public static JsonValue Rollback(JsonValue args)
         {
@@ -220,33 +280,124 @@ namespace EplanMcpHost
 
             if (kind == "delete_page")
             {
-                Page page = Context.FindPage(pageName, projectName);
+                Page page;
+                try
+                {
+                    page = Context.FindPage(pageName, projectName);
+                }
+                catch (HostException missing)
+                {
+                    if (missing.Code == "PAGE_NOT_FOUND")
+                    {
+                        throw new HostException("ROLLBACK_TARGET_MISSING",
+                            "页「" + pageName + "」已经不在项目里，可能被手动删掉了，也可能早已随别的回退删过。",
+                            "这种情况不需要再回退，历史记录保持原样。");
+                    }
+                    throw;
+                }
+                // C-12：回退会删页/删对象，属于写路径，只读项目必须拒绝。
+                Context.RequireWritable(page.Project);
+
+                // 同名页不一定是当初建的那一页：记录里有 pageObjectId 就核对。
+                string expectedPageId = undo["pageObjectId"].AsString(null);
+                string actualPageId = null;
+                try { actualPageId = page.ObjectIdentifier.ToString(); } catch { }
+                if (!string.IsNullOrEmpty(expectedPageId) && !string.IsNullOrEmpty(actualPageId) &&
+                    !string.Equals(expectedPageId, actualPageId, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new HostException("ROLLBACK_TARGET_MISSING",
+                        "同名页「" + pageName + "」的身份和这次 page_create 记录不一致（记录 id=" + expectedPageId +
+                        "，现在 id=" + actualPageId + "）。它可能是后来新建的另一页，拒绝删除。",
+                        "这种情况不需要再回退，历史记录保持原样。");
+                }
+
                 int functions = page.Functions == null ? 0 : page.Functions.Length;
                 page.Remove();
                 result.Set("undone", JsonValue.NewBool(true));
                 result.Set("action", JsonValue.NewString("删掉这次建的页"));
                 result.Set("removedFunctions", JsonValue.NewNumber(functions));
+                result.Set("removedPageId", JsonValue.NewString(actualPageId));
             }
             else if (kind == "remove_object")
             {
-                string objectName = undo["name"].AsString(null);
-                Page page = Context.FindPage(pageName, projectName);
-                Function target = null;
-                if (page.Functions != null)
+                // C-13：按稳定 ObjectIdentifier（+ 类型/符号指纹）定位当时插入的那个对象；
+                // 绝不按 Function.Name 找第一个同名对象，也不再只看 page.Functions。
+                // 候选是 page.AllPlacements —— 符号、文字、图形都是 Placement，都能被回退。
+                Page page;
+                try
                 {
-                    foreach (Function function in page.Functions)
+                    page = Context.FindPage(pageName, projectName);
+                }
+                catch (HostException missing)
+                {
+                    if (missing.Code == "PAGE_NOT_FOUND")
                     {
-                        if (function.Name == objectName) { target = function; break; }
+                        throw new HostException("ROLLBACK_TARGET_MISSING",
+                            "页「" + pageName + "」已经不在项目里，这次插入的对象无法定位（可能已随整页回退被删掉）。",
+                            "这种情况不需要再回退，历史记录保持原样。");
+                    }
+                    throw;
+                }
+                // C-12：回退会删对象，属于写路径，只读项目必须拒绝。
+                Context.RequireWritable(page.Project);
+
+                UndoFingerprint wanted = FingerprintFromUndo(undo);
+                List<Placement> placements = new List<Placement>();
+                List<UndoCandidate> candidates = new List<UndoCandidate>();
+                Placement[] allPlacements = page.AllPlacements;
+                if (allPlacements != null)
+                {
+                    foreach (Placement placement in allPlacements)
+                    {
+                        placements.Add(placement);
+                        candidates.Add(CandidateFromPlacement(placement));
                     }
                 }
-                if (target == null)
+
+                UndoLookupResult lookup = UndoTarget.Find(candidates, wanted);
+                if (lookup.Kind == UndoLookup.UnsafeLegacy)
+                {
+                    throw new HostException("ROLLBACK_TARGET_UNSAFE",
+                        "这条 symbol_insert 记录来自旧版，只有对象名字「" + (wanted.Name ?? "?") +
+                        "」，没有 objectId / 位置指纹。同名对象可能不止一个，按名字删可能删到别人的元件，所以拒绝自动回退。",
+                        "请人工核对后手动删除当初插入的那个元件；新插入的操作会记录 objectId，可以安全回退。");
+                }
+                if (lookup.Kind == UndoLookup.NotFound)
+                {
                     throw new HostException("ROLLBACK_TARGET_MISSING",
-                        "页上已经找不到对象 " + objectName + "，可能被手动删掉了。",
+                        "页「" + pageName + "」上已经找不到这次插入的对象（objectId=" + (wanted.ObjectId ?? "(无)") +
+                        (string.IsNullOrEmpty(wanted.Name) ? "" : "，name=" + wanted.Name) +
+                        "）。可能被手动删掉了，也可能已经回退过。",
                         "这种情况不需要再回退，历史记录保持原样。");
+                }
+                if (lookup.Kind == UndoLookup.Ambiguous)
+                {
+                    throw new HostException("ROLLBACK_TARGET_AMBIGUOUS",
+                        "页「" + pageName + "」上有 " + lookup.Count + " 个对象同时匹配这条回退记录，不能猜一个删。",
+                        "请人工核对后手动删除目标对象；历史记录保持原样。");
+                }
+                if (lookup.Kind == UndoLookup.FingerprintMismatch)
+                {
+                    throw new HostException("ROLLBACK_TARGET_MISSING",
+                        "对象的 objectId 虽然对上了（" + wanted.ObjectId + "），但类型/符号指纹和插入时记录的不一致（记录 " +
+                        (wanted.TypeName ?? "?") + "/" + (wanted.Symbol ?? "?") + "）。" +
+                        "id 可能被复用或数据已变，它已不是当初插入的那个对象，拒绝删除。",
+                        "这种情况不需要再回退，历史记录保持原样。");
+                }
+
+                Placement target = placements[lookup.Index];
+                string removedName = wanted.Name;
+                try
+                {
+                    Function removedFunction = target as Function;
+                    if (removedFunction != null) removedName = removedFunction.Name;
+                }
+                catch { }
                 target.Remove();
                 result.Set("undone", JsonValue.NewBool(true));
                 result.Set("action", JsonValue.NewString("删掉这次插入的元件"));
-                result.Set("removedObject", JsonValue.NewString(objectName));
+                result.Set("removedObject", JsonValue.NewString(removedName));
+                result.Set("removedObjectId", JsonValue.NewString(wanted.ObjectId));
             }
             else
             {

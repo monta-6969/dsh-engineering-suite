@@ -21,6 +21,12 @@ import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, mkdtempSy
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
+import { mechText } from './core.js'
+
+function assertLosslessJson(value) {
+  assert.deepEqual(value, JSON.parse(JSON.stringify(value)))
+}
+
 /** 归一化并断言成功；返回整块板。跨段共用，所以放在最外层。 */
 function build(spec) {
   const result = normalize(spec)
@@ -642,7 +648,7 @@ test('icon is a small valid svg', () => {
 test('host halves export apply and index does not register tools', async () => {
   const index = await import('./index.js')
   assert.equal(typeof index.apply, 'function')
-  assert.deepEqual(index.inject, ['webServer', 'connection'])
+  assert.deepEqual(index.inject, ['webServer', 'connection', 'connection.authentication'])
   const tools = await import('./tools.js')
   assert.equal(typeof tools.apply, 'function')
   assert.ok(existsSync(path.join(root, 'core.js')))
@@ -3456,6 +3462,25 @@ const sample = {
   ],
 }
 
+test('draft presentationMeta survives JSON on invalid links and partial results', async () => {
+  const agent = { agent: { id: 'draft-meta' } }
+  const args = { ...sample, links: [{ a: 'Z2_mandrel', b: 'p1' }] }
+  const value = await draft.execute(args, agent)
+  assert.equal(value.error.code, 'DRAFT_INVALID')
+  assert.equal(value.error.field, 'links[0].a')
+  const meta = result => draft.output.presentationMeta(args, result)
+  assert.deepEqual(meta(value), {})
+  const valid = { rev: 43, level: 0, count: 173, average: 0, title: '' }
+  assert.deepEqual(meta(valid), valid)
+  const circular = {}
+  circular.self = circular
+  for (const bad of [undefined, NaN, Infinity, -Infinity, 1n, new Date(), circular]) {
+    const partial = meta({ rev: 43, level: -0, average: bad, title: bad })
+    assert.deepEqual(partial, { rev: 43, level: 0 })
+    assert.deepEqual(JSON.parse(JSON.stringify(partial)), partial)
+  }
+})
+
 test('draft registers both tools with model-facing schemas', () => {
   assert.ok(draft)
   assert.ok(peek)
@@ -3712,6 +3737,7 @@ const mech = tools.get('draft_mech')
 test('draft_mech 列出常用机构、画法与传动比', async () => {
   assert.ok(mech, '目录工具要注册')
   const all = await mech.execute({}, exec)
+  assertLosslessJson(all)
   assert.equal(all.ok, true)
   assert.match(all.text, /带传动/)
   assert.match(all.text, /凸轮机构/)
@@ -3829,6 +3855,7 @@ test('draft_check 逐条给出原因和改法，干净时说干净', async () =>
   assert.match(dirty.digest, /检查：穿模 1 · 角度 1/)
 
   const report = await check.execute({}, exec)
+  assertLosslessJson(report)
   assert.equal(report.ok, true)
   assert.equal(report.clean, false)
   assert.equal(report.counts.clash, 1)
@@ -4229,6 +4256,7 @@ test('每次提交都要刷新交付文件：改了板却不动 .draftboard 就�
 
   // 再走一个不同的提交点：draft_patch。它同样改板，同样必须刷新文件。
   const patched = await run('draft_patch', { parts: [{ id: 'saddle', label: '滑台（加长）' }] })
+  assertLosslessJson(patched)
   assert.equal(patched.ok, true, JSON.stringify(patched.error))
   const afterPatch = fileOf()
   assert.equal(afterPatch.rev, patched.rev, `交付文件停在 rev ${afterPatch.rev}，会话板已经 rev ${patched.rev}`)
@@ -4239,6 +4267,8 @@ test('每次提交都要刷新交付文件：改了板却不动 .draftboard 就�
   assert.equal(rebuilt.design.requirements.task, 'motion', '从交付文件重建之后意图丢了')
   } finally {
     process.env.DSH_HOME = savedHome
+    rmSync(ownHome, { recursive: true, force: true })
+    rmSync(ws, { recursive: true, force: true })
   }
 })
 
@@ -4323,6 +4353,8 @@ test('用户原话：不经手模型抄进板，日志读不出来时一条都�
     assert.deepEqual(got.prompts.map((item) => item.seq), [1, 3], '顺序不对或旧的那条被改写了')
   } finally {
     process.env.DSH_HOME = savedHome
+    rmSync(ownHome, { recursive: true, force: true })
+    rmSync(ws, { recursive: true, force: true })
   }
 })
 
@@ -4554,6 +4586,73 @@ test('一个对话一块板：另一段对话写自己那份，互不覆盖', as
   assert.match(String(declared.description || ''), /session-/, 'board 的说明里要给个键长什么样')
 })
 
+test('draft_peek 只读打开 .draftboard 快照，按会话工作目录解析并保留扩展特征与原始连接', async () => {
+  const relative = '竹序-SW/reports/装配.draftboard'
+  const file = path.join(workspace, relative)
+  mkdirSync(path.dirname(file), { recursive: true })
+  const board = normalize(sample).board
+  board.rev = 43
+  board.parts[0].features = [{ id: 'window', kind: 'pocket', depth: 1 }]
+  board.links = [{ a: 'p1', b: 'p2', kind: 'weld' }]
+  const bytes = '\uFEFF' + draftFileText(board)
+  writeFileSync(file, bytes)
+  const before = readFileSync(path.join(boardDir, 'current.json'))
+  const args = { board: relative, show_image: false }
+  const value = await peek.execute(args, exec)
+  assert.equal(value.ok, true, JSON.stringify(value.error))
+  assert.deepEqual([value.rev, value.count, value.linkCount], [43, 3, 1])
+  const text = peek.output.render(args, value)[0].text
+  assert.match(text, /只读快照.*连接 1 条/)
+  assert.match(text, /rev 43/)
+  assert.doesNotMatch(text, /digest\.md/)
+  const image = await peek.execute({ board: file, rev: 43, show_image: true }, exec)
+  assert.ok(image.image?.attachmentId, JSON.stringify(image.error))
+  assert.equal(readFileSync(file, 'utf8'), bytes)
+  assert.deepEqual(readFileSync(path.join(boardDir, 'current.json')), before)
+})
+
+test('draft_peek 区分同名逻辑板与显式文件路径', async () => {
+  const key = 'demo.draftboard'
+  const root = path.join(workspace, 'isolated')
+  const dir = boardDirFor(root, key)
+  mkdirSync(dir, { recursive: true })
+  const board = normalize(sample).board
+  writeFileSync(path.join(dir, 'current.json'), JSON.stringify({ ...board, rev: 2 }))
+  writeFileSync(path.join(workspace, key), draftFileText({ ...board, rev: 3 }))
+  const local = new Map()
+  apply({ ...ctx, tools: { register(tool) { local.set(tool.name, tool) } } }, { boardDir: root })
+  const read = local.get('draft_peek')
+  assert.equal((await read.execute({ board: key }, exec)).rev, 2)
+  assert.equal((await read.execute({ board: './' + key }, exec)).rev, 3)
+})
+
+test('draft_peek 与 draft_import 对无效路径、格式及版本给出可见错误', async () => {
+  const board = './test.draftboard'
+  const file = path.join(workspace, board)
+  const snapshot = JSON.parse(draftFileText({ ...normalize(sample).board, rev: 4 }))
+  for (const content of ['{', JSON.stringify({ ...snapshot, format: 'other' }),
+    JSON.stringify({ ...snapshot, parts: [snapshot.parts[0], snapshot.parts[0]] })]) {
+    writeFileSync(file, content)
+    const value = await peek.execute({ board }, exec)
+    assert.equal(value.ok, false)
+    assert.match(peek.output.render({ board }, value)[0].text, /code=DRAFT_/)
+  }
+  writeFileSync(file, JSON.stringify(snapshot))
+  const mismatch = await peek.execute({ board, rev: 3 }, exec)
+  assert.equal(mismatch.error.field, 'rev')
+  assert.match(mismatch.error.message, /rev 4/)
+  for (const name of ['./missing.draftboard', './other.json']) {
+    const value = await peek.execute({ board: name }, exec)
+    assert.equal(value.ok, false)
+    assert.ok(!value.empty)
+  }
+  const importer = tools.get('draft_import')
+  const args = { file: board }
+  const result = await importer.execute(args, exec)
+  assert.equal(result.error.code, 'DRAFT_IMPORT')
+  assert.match(importer.output.render(args, result)[0].text, /draft_peek.*test\.draftboard/)
+})
+
 test('listBoards 按更新时间倒序列出所有对话的草稿', async () => {
   const boards = await listBoards(path.join(home, 'draft'))
   // sess-tree-root / sess-adopt-root 是前面用例里那两棵子代理树的板：
@@ -4616,12 +4715,13 @@ test('draft_export：solidworks 只跟 step 一起用；不给它就完全不碰
   assert.match(bad.error.message, /只跟 step/)
   const value = await exportTool.execute({ format: 'step', name: 'no-sw' }, exec)
   assert.equal(value.ok, true)
+  assertLosslessJson(value)
   assert.equal(value.solidworks, undefined, '没给 solidworks 却去碰了 SolidWorks')
   assert.ok(existsSync(value.file), `没写出 STEP：${value.file}`)
   assert.doesNotMatch(value.text, /SolidWorks 读回|没开着/)
 })
 
-test('cleanup', () => {
+test.after(() => {
   rmSync(home, { recursive: true, force: true })
   if (workspace) rmSync(workspace, { recursive: true, force: true })
 })
@@ -13816,6 +13916,450 @@ test('提示词那一跳不许返回 null：照 DSH 的组装走一遍不许抛'
       assert.equal(d3.ok, true, JSON.stringify(d3.error))
       assert.equal(d3.board, 'box3')
       assert.ok(d3.file && d3.file.includes('box3'), `空标题子板文件应以 board 键命名: ${d3.file}`)
+    } finally {
+      if (before === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = before
+      rmSync(home, { recursive: true, force: true })
+      rmSync(ws, { recursive: true, force: true })
+    }
+  })
+
+  test('回归：轴承 patch 缩小 dims[1] 后内孔同步更新并报出轴孔冲突，draft_order handoff 包含 parts', async () => {
+    const initial = normalize({
+      parts: [
+        { id: 'shaft', shape: 'rod', dims: [12, 60], at: [0, 0, 0] },
+        { id: 'brg', shape: 'bearing', dims: [32, 12, 10], mount: { on: 'shaft', at: 0.5 } },
+      ],
+    })
+    assert.equal(initial.ok, true)
+    assert.equal(initial.board.parts.find((p) => p.id === 'brg').hole, 12)
+
+    const edited = applyEdits(initial.board, {
+      parts: [{ id: 'brg', dims: [32, 10, 10] }],
+    })
+    assert.equal(edited.ok, true)
+    const after = normalize(edited.spec)
+    assert.equal(after.ok, true)
+    const brg = after.board.parts.find((p) => p.id === 'brg')
+    assert.deepEqual(brg.dims, [32, 10, 10])
+    assert.equal(brg.hole, 10, '轴承 dims[1] 缩小后 part.hole 必须同步为 10')
+    assert.equal(brg.features.some((f) => f.kind === 'bore'), false, '轴承不应派生残留 bore 特征')
+    const report = inspectBoard(after.board)
+    const conflict = (report.issues || []).some((issue) => /brg|shaft/.test(JSON.stringify(issue)) && /10|12|装不下|套不进去|穿/.test(JSON.stringify(issue)))
+    assert.equal(conflict, true, `Ø12 轴套 Ø10 轴承必须报冲突: ${JSON.stringify(report.issues)}`)
+
+    const home = mkdtempSync(path.join(tmpdir(), 'draft-handoff-'))
+    const ws = mkdtempSync(path.join(tmpdir(), 'draft-handoff-ws-'))
+    const before = process.env.DSH_HOME
+    process.env.DSH_HOME = home
+    try {
+      const { apply } = await import('./tools.js')
+      const { ctx, tools } = makeToolHost(home, ws)
+      apply(ctx, { inlineImages: 'never' })
+      const exec = { agent: { id: 'sess-handoff' } }
+      await tools.get('draft').execute({ parts: [{ id: 'base', shape: 'plate', dims: [80, 60, 10], at: [0, 0, 0] }] }, exec)
+      const ordered = await tools.get('draft_order').execute({
+        action: 'draft',
+        id: 'housing-order',
+        parts: ['housing_shell'],
+        frame: 'base',
+        bounds: [100, 80, 50],
+        ports: [{ id: 'mount', mate: 'base/top', spec: '4xM4' }],
+        checks: ['外包络 ≤ 100×80×50'],
+        brief: '非标外壳',
+      }, exec)
+      assert.equal(ordered.ok, true, JSON.stringify(ordered.error))
+      assert.deepEqual(ordered.handoff.parts, ['housing_shell'], 'handoff 必须带回点名的 parts 清单')
+    } finally {
+      if (before === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = before
+      rmSync(home, { recursive: true, force: true })
+      rmSync(ws, { recursive: true, force: true })
+    }
+  })
+
+  const branchHost = async (t) => {
+    const ws = mkdtempSync(path.join(tmpdir(), 'draft-branch-'))
+    t.after(() => rmSync(ws, { recursive: true, force: true }))
+    const home = path.join(ws, 'internal')
+    const { ctx, tools } = makeToolHost(home, ws)
+    const { apply } = await import('./tools.js')
+    apply(ctx, { boardDir: home, inlineImages: 'off' })
+    const run = (name, args) => tools.get(name).execute(args, { agent: { id: 'branch-test' } })
+    const args = { board: './源.draftboard', format: 'draftboard', dir: '分支', name: '副本' }
+    return { ws, home, tools, run, args, source: path.join(ws, args.board) }
+  }
+
+  test('mechText 仅 worm 显示蜗杆，同轴、锥齿与未知类型不误标', () => {
+    const { parts } = build({ parts: ['a', 'b'].map(id => ({ id, shape: 'rod', dims: [10, 30] })) }).board
+    const text = kind => mechText({ a: 'a', b: 'b', kind }, parts)
+    assert.match(text('worm'), /^蜗杆 /)
+    assert.match(text('coaxial'), /^同轴 /)
+    assert.match(text('bevel'), /^锥齿轮 /)
+    assert.match(text('keyed'), /^keyed /)
+  })
+
+  test('draft_peek ids 保留孔系、参数、端口连接、顺序及扩展字段，拒绝未知 ID', async (t) => {
+    const { home, tools, run, args, source } = await branchHost(t)
+    const tool = tools.get('draft_peek')
+    assert.equal(tool.parameters.properties.ids.items.type, 'string')
+    const b = build({ params: { d: 12 }, parts: ['a', 'aa', 'b', 'c'].map(id =>
+      ({ id, shape: 'rod', dims: ['d', 20], ports: [{ id: 'end', p: [0, 0, 10], n: [0, 0, 1] }] })) }).board
+    b.rev = 43
+    b.parts[0].features = [{ id: 'f1', kind: 'counterbore', atXZ: [2.123456, -3], headDia: 5, dia: 3 }]
+    b.links = [{ a: 'b/end', b: 'a/end', kind: 'bolt', extra: 9 }, { a: 'aa', b: 'b', kind: 'press' }]
+    const bytes = JSON.stringify({ format: 'dsh-draft/1', kind: 'draft-board', ...b })
+    writeFileSync(source, bytes)
+    const params = { board: args.board, rev: 43, ids: ['c', 'a', 'c'] }
+    const r = await run('draft_peek', params)
+    assert.ok(r.ok, JSON.stringify(r.error))
+    const disk = JSON.parse(bytes)
+    assert.deepEqual(r.parts, [disk.parts[3], disk.parts[0]])
+    assert.deepEqual(r.links, [disk.links[0]])
+    assert.equal(r.joints.some(j => j.a === 'b/end' && j.b === 'a/end'), true)
+    assert.deepEqual(r.params, disk.params)
+    assert.deepEqual(JSON.parse(tool.output.render(params, r)[0].text.split('\n').at(-1)).parts, r.parts)
+    for (const ids of [[], [' '], [1], 'a', ['a', 'unknown']]) {
+      const invalid = await run('draft_peek', { ...params, ids })
+      assert.equal(invalid.error?.field, 'ids')
+      assert.match(tool.output.render(params, invalid)[0].text, /DRAFT_INVALID/)
+    }
+    assert.equal((await run('draft_peek', { ...params, rev: 42 })).error.field, 'rev')
+    assert.equal((await run('draft_peek', { ...params, board: args.board + '#ids=a' })).error.field, 'ids')
+    assert.equal(existsSync(home), false)
+    assert.equal(readFileSync(source, 'utf8'), bytes)
+  })
+
+  test('draft_peek ids 长轴、螺旋件和正交销接头的完整输出能无损往返 JSON', async (t) => {
+    const { run, args, source } = await branchHost(t)
+    const { board } = build({
+      parts: [
+        { id: 'C44shaft', shape: 'pin', dims: [6, 188], at: [288, 0, 0], rot: [0, 90, 0],
+          ports: [{ id: 'e0', kind: 'end', dia: 6, p: [0, 0, -97], n: [0, 0, -1] }] },
+        { id: 'flight233', shape: 'screw', dims: [14, 49], hole: 6, lead: 12, hand: 'right', at: [233.5, 0, 0], rot: [0, 90, 0] },
+        { id: 'P3-1', shape: 'box', dims: [50, 68, 16], at: [243, 0, -25], rot: [0, 90, 0],
+          features: [{ kind: 'bore', id: 'f0', dia: 34, at: [-7.5, 0], through: true }] },
+        { id: 'P3dowel-1', shape: 'pin', dims: [6, 24], at: [243, -24, 0] },
+        { id: 'Z1_rocker_tie_ear_L', shape: 'box', dims: [10.6, 26.3, 8], at: [52, 33, 35.65],
+          features: [{ kind: 'bore', id: 'tie', dia: 4.5, at: [0, -7.85], through: true }] },
+      ],
+      links: [{ a: 'flight233', b: 'C44shaft', kind: 'weld' }, { a: 'P3-1', b: 'P3dowel-1', kind: 'pin' }],
+    })
+    const bytes = draftFileText({ ...board, rev: 46 })
+    writeFileSync(source, bytes)
+    const ids = ['C44shaft', 'flight233', 'P3-1', 'Z1_rocker_tie_ear_L']
+    const value = await run('draft_peek', { board: args.board, ids })
+    assert.ok(value.ok, JSON.stringify(value.error))
+    const [shaft, flight] = value.parts
+    assert.deepEqual(value.parts.map(p => p.id), ids)
+    assert.deepEqual(shaft.dims, [6, 188])
+    assert.deepEqual(shaft.ports.find(p => p.id === 'e0').p, [0, 0, -97])
+    assert.deepEqual([flight.shape, flight.lead, flight.pitch, flight.hand], ['screw', 12, 12, 'right'])
+    assert.ok(flight.features.some(f => f.kind === 'bore' && f.dia === 6 && f.through))
+    // 旋转 90° 后点积约 -6.12e-17。只看 digest 会漏掉结构化结果里的 -0。
+    const joint = value.joints.find(j => j.a === 'P3-1/f0' && j.b === 'P3dowel-1/e0')
+    assert.deepEqual([joint.dot, joint.gap, joint.aligned], [0, 25.89, false])
+    assertLosslessJson(value)
+    assert.deepEqual(JSON.parse(value.digest.split('\n').at(-1)).joints, value.joints)
+    assert.equal(readFileSync(source, 'utf8'), bytes)
+  })
+
+  test('draft_patch 预演回传过期证据时省略缺失的 rev', async (t) => {
+    const { run, args, source } = await branchHost(t)
+    const { board } = build({
+      parts: [{ id: 'shaft', shape: 'rod', dims: [6, 188], at: [0, 0, 0] }],
+    })
+    writeFileSync(source, draftFileText({ ...board, rev: 1 }))
+    const value = await run('draft_patch', {
+      board: args.board, dryRun: true, parts: [{ id: 'shaft', at: [10, 0, 0] }],
+      design: { evidence: [{ id: 'probe', target: 'shaft', quantity: 'length' }] },
+    })
+    assert.ok(value.ok, JSON.stringify(value.error))
+    assert.deepEqual(value.staleEvidence, [{ id: 'probe', target: 'shaft', quantity: 'length' }])
+    assertLosslessJson(value)
+  })
+
+  test('draft_peek ids 不把溢出的特征值静默改成 null', async (t) => {
+    const { run, args, source } = await branchHost(t)
+    const { board } = build({ parts: [{ id: 's', shape: 'screw', dims: [14, 49] }] })
+    board.parts[0].features = [{ kind: 'bore', dia: 'overflow' }]
+    writeFileSync(source, draftFileText({ ...board, rev: 1 }).replace('"overflow"', '1e400'))
+    const value = await run('draft_peek', { board: args.board, ids: ['s'] })
+    assert.equal(value.ok, false)
+    assert.equal(value.error.code, 'DRAFT_OUTPUT')
+    assert.match(value.error.message, /dia/)
+    assertLosslessJson(value)
+  })
+
+  test('draft_peek rev43 精确回读轴肩、接头及同轴副，check 和 animate 保持同向同速', async (t) => {
+    const { home, tools, run, source } = await branchHost(t)
+    const board = process.env.DRAFT_TEST_REV43 ? path.resolve(process.env.DRAFT_TEST_REV43) : source
+    const shoulder = 'Z1-S7_shoulder'
+    const pulley = 'PWR_degum_p18T'
+    const shaft = 'PWR_degum_shaft'
+    if (board === source) {
+      const b = build({
+        parts: [
+          { id: shoulder, shape: 'sleeve', dims: [47.4, 4], hole: 34, at: [115, 0, 0], rot: [0, 90, 0], desc: 'X110–114' },
+          { id: pulley, shape: 'pulley', dims: [17.189, 10], at: [148, -72, 38], rot: [0, 90, 0] },
+          { id: shaft, shape: 'rod', dims: [5, 25], at: [146.75, -72, 38], rot: [0, 90, 0] },
+          { id: 'Z1-S7', shape: 'rod', dims: [34, 20], at: [115, 0, 0], rot: [0, 90, 0] },
+        ],
+        links: [{ a: pulley, b: shaft, kind: 'coaxial' }, { a: 'Z1-S7', b: shoulder, kind: 'weld' }],
+      }).board
+      writeFileSync(source, draftFileText({ ...b, rev: 43 }))
+    }
+    const bytes = readFileSync(board)
+    const before = statSync(board)
+    const raw = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''))
+    const args = { board, rev: 43 }
+    const summary = await run('draft_peek', args)
+    assert.ok(summary.ok, JSON.stringify(summary.error))
+    assert.match(summary.digest, /传动：同轴 /)
+    assert.doesNotMatch(summary.digest, /传动：.*蜗杆/)
+    assert.equal(summary.parts, undefined)
+    const ids = [shoulder, pulley]
+    const selected = await run('draft_peek', { ...args, ids })
+    assert.ok(selected.ok, JSON.stringify(selected.error))
+    assert.deepEqual(selected.parts, ids.map(id => raw.parts.find(p => p.id === id)))
+    const [part] = selected.parts
+    assert.deepEqual([part.shape, part.at, part.rot, part.dims], ['sleeve', [115, 0, 0], [0, 90, 0], [47.4, 4]])
+    assert.deepEqual(part.features.find(f => f.kind === 'bore' && f.dia === 34 && f.through)?.at, [0, 0])
+    assert.deepEqual(selected.links, raw.links.filter(l => ids.includes(l.a) || ids.includes(l.b)))
+    assert.ok(selected.links.some(l => l.b === shoulder && l.kind === 'weld'))
+    assert.ok(selected.mechs.some(m => m.a === pulley && m.b === shaft && m.kind === 'coaxial'))
+    const legacy = await run('draft_peek', { ...args, board: board + '#ids=' + ids.join(',') })
+    assert.deepEqual(legacy, selected)
+    const detailText = tools.get('draft_peek').output.render({ ...args, ids }, selected)[0].text
+    assert.match(detailText, /"at":\[115,0,0\]/)
+    if (process.env.DRAFT_TEST_REV43) {
+      assert.match(summary.digest, /传动：同轴 B1 .*同轴 B3 /)
+      assert.ok(selected.joints.some(j => j.a === pulley + '/e0' && j.b === shaft + '/e0' && j.gap === 3.5))
+      assert.equal(selected.links.length, 4)
+    }
+    const check = await run('draft_check', { ...args, code: 'axis' })
+    assert.ok(check.ok, JSON.stringify(check.error))
+    assert.doesNotMatch(check.text, /蜗轮蜗杆/)
+    const anim = await run('draft_animate', { board, motor: shaft, rpm: 1200 })
+    assert.ok(anim.ok, JSON.stringify(anim.error))
+    assert.ok(anim.drives.some(e => e.from === pulley && e.to === shaft && e.kind === 'coaxial' && e.ratio === 1))
+    assert.ok(anim.text.split('\n').some(line => line.includes(pulley) && line.includes(anim.rpm + 'rpm 正')))
+    assert.equal(existsSync(home), false)
+    assert.deepEqual(readFileSync(board), bytes)
+    assert.equal(statSync(board).mtimeMs, before.mtimeMs)
+    t.diagnostic([part.id, part.at, part.rot, part.dims, selected.links.length + ' links', anim.rpm + ' rpm'].join(' | '))
+  })
+
+  test('draft_export 分支逐字节保留参数、批准、不变量与扩展字段，并发创建只成功一次', async (t) => {
+    const { ws, home, tools, run, args, source } = await branchHost(t)
+    const exporter = tools.get('draft_export')
+    assert.ok(exporter.parameters.properties.format.enum.includes('draftboard'))
+    const board = build({
+      params: { width: 20 },
+      parts: [
+        { id: 'base', shape: 'box', dims: ['width', 20, 10], at: [0, 0, 0] },
+        { id: 'cap', shape: 'plate', dims: [20, 20, 5], at: [0, 0, 7.5] },
+      ],
+      links: [{ a: 'base', b: 'cap', kind: 'weld' }],
+      design: { decisions: [{ id: 'layout', label: '布局', status: 'approved', scope: 'layout', invariants: ['part:base@at'] }] },
+    }).board
+    board.rev = 43
+    board.parts[0].features = [{ kind: 'pocket', depth: 1, size: [5, 5] }]
+    board.extension = { unknown: null, checks: ['retained'] }
+    const bytes = Buffer.from('\uFEFF' + JSON.stringify({ format: 'dsh-draft/1', kind: 'draft-board', ...board }))
+    writeFileSync(source, bytes)
+    const results = await Promise.all([run('draft_export', args), run('draft_export', args)])
+    assert.equal(results.filter(r => r.ok).length, 1, JSON.stringify(results))
+    const { file, rev } = results.find(r => r.ok)
+    assert.equal(file, path.join(ws, '分支', '副本.draftboard'))
+    assert.equal(rev, 43)
+    assert.deepEqual(readFileSync(file), bytes)
+    assert.equal(existsSync(home), false)
+    assert.deepEqual(readdirSync(path.dirname(file)), ['副本.draftboard'])
+    const blocked = await run('draft_patch', { board: file, parts: [{ id: 'base', at: [5, 5, 5] }] })
+    assert.equal(blocked.error?.code, 'DRAFT_INVARIANT', JSON.stringify(blocked.error))
+    assert.deepEqual(readFileSync(file), bytes)
+    assert.deepEqual(readFileSync(source), bytes)
+  })
+
+  test('draft_export 分支按零件 ID 验证端口连接，保留端口并拒绝悬空端点', async (t) => {
+    const { source, args, run } = await branchHost(t)
+    const parts = ['base', 'cap'].map(id => ({ id, shape: 'plate', dims: [40, 40, 8], features: [{ kind: 'bore', dia: 6 }] }))
+    const links = [{ a: 'base/f0', b: 'cap/f0', kind: 'bolt' }]
+    const snapshot = () => JSON.stringify({ format: 'dsh-draft/1', kind: 'draft-board', rev: 43, parts, links })
+    writeFileSync(source, snapshot())
+    const result = await run('draft_export', args)
+    assert.equal(result.ok, true, JSON.stringify(result.error))
+    assert.equal(readFileSync(result.file, 'utf8'), snapshot())
+    links[0].b = 'missing/f0'
+    writeFileSync(source, snapshot())
+    const bad = await run('draft_export', { ...args, name: '悬空' })
+    assert.equal(bad.ok, false)
+    assert.match(bad.error.message, /不存在|找不到|未知/)
+  })
+
+  test('draft_export 旧 schema 用文件名指定分支，显式几何格式和默认 STEP 仍按原规则处理', async (t) => {
+    const { ws, run, args, source } = await branchHost(t)
+    writeFileSync(source, draftFileText({ ...build({ parts: [{ id: 'p', shape: 'box', dims: [10, 10, 10] }] }).board, rev: 3 }))
+    const legacy = { board: args.board, dir: args.dir, name: '副本.draftboard' }
+    const copy = await run('draft_export', legacy)
+    assert.equal(copy.format, 'draftboard')
+    assert.equal(copy.file, path.join(ws, legacy.dir, legacy.name))
+    assert.deepEqual(readFileSync(copy.file), readFileSync(source))
+    assert.match((await run('draft_export', legacy)).error.message, /拒绝覆盖/)
+    const step = await run('draft_export', { ...legacy, dir: ws, format: 'step' })
+    assert.equal(step.file, path.join(ws, legacy.name + '.step'))
+    const defaultStep = await run('draft_export', { ...legacy, dir: ws, name: 'part' })
+    assert.equal(defaultStep.file, path.join(ws, 'part.step'))
+  })
+
+  test('draft_export 分支拒绝缺失、损坏、重复 ID、无效连接、同源和已有目标，错误可见', async (t) => {
+    const { ws, tools, run, args, source } = await branchHost(t)
+    const reject = async (params, pattern) => {
+      const result = await run('draft_export', params)
+      assert.equal(result.ok, false, JSON.stringify(params))
+      assert.match(tools.get('draft_export').output.render(params, result)[0].text, pattern)
+    }
+    await reject(args, /文件不存在/)
+    const part = { id: 'p', shape: 'box', dims: [2, 2, 2] }
+    const data = { format: 'dsh-draft/1', kind: 'draft-board', rev: 43, parts: [part], links: [] }
+    for (const content of ['{', '{}', JSON.stringify({ ...data, parts: [part, part] }),
+      JSON.stringify({ ...data, links: [{ a: 'p', b: 'missing' }] }),
+      JSON.stringify({ ...data, parts: [{ id: 'p', shape: 'invalid' }] })]) {
+      writeFileSync(source, content)
+      await reject(args, /code=DRAFT_/)
+      assert.equal(readFileSync(source, 'utf8'), content)
+    }
+    writeFileSync(source, JSON.stringify(data))
+    await reject({ ...args, name: '../源' }, /文件名/)
+    await reject({ ...args, name: '' }, /文件名/)
+    await reject({ ...args, board: 'session-1' }, /文件路径/)
+    await reject({ ...args, dir: '.', name: '源.draftboard' }, /拒绝覆盖/)
+    assert.deepEqual(readdirSync(ws), ['源.draftboard'])
+    const target = path.join(ws, '旧.draftboard')
+    writeFileSync(target, 'protected')
+    await reject({ ...args, dir: '.', name: '旧' }, /目标文件已存在，拒绝覆盖/)
+    assert.equal(readFileSync(target, 'utf8'), 'protected')
+    assert.equal(readFileSync(source, 'utf8'), JSON.stringify(data))
+  })
+
+  // 外部工程快照只作只读输入。未提供时使用内置样本，持续覆盖整条调用链。
+  test('draft_export rev43 分支 → peek/check/probe → patch rev44 → order，源文件不变', async (t) => {
+    const { ws, run, args, source } = await branchHost(t)
+    const real = process.env.DRAFT_TEST_REV43
+    if (real) args.board = path.resolve(real)
+    else writeFileSync(source, draftFileText({ ...build({ parts: [{ id: 'base', shape: 'box', dims: [10, 10, 10] }] }).board, rev: 43 }))
+    const original = real ? args.board : source
+    const bytes = readFileSync(original)
+    const before = statSync(original)
+    const input = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''))
+    assert.equal(input.rev, 43)
+    const ok = async (name, params) => {
+      const result = await run(name, params)
+      assert.equal(result.ok, true, JSON.stringify({ name, params, error: result.error }))
+      return result
+    }
+    const result = await ok('draft_export', { board: args.board, dir: args.dir, name: args.name + '.draftboard' })
+    const board = result.file
+    assert.equal(board, path.join(ws, '分支', '副本.draftboard'))
+    assert.deepEqual(readFileSync(board), bytes)
+    const peek = await ok('draft_peek', { board, show_image: false })
+    assert.deepEqual([peek.rev, peek.count, peek.linkCount], [43, input.parts.length, input.links.length])
+    assert.equal((await ok('draft_check', { board })).rev, 43)
+    await ok('draft_probe', { board, task: 'realize' })
+    const id = input.parts[0].id
+    const patch = await ok('draft_patch', { board, parts: [{ id, desc: 'branch test' }] })
+    assert.deepEqual([patch.rev, patch.file, patch.workspace.status], [44, board, 'saved'])
+    assert.equal((await ok('draft_peek', { board, show_image: false })).rev, 44)
+    const order = await ok('draft_order', { board, action: 'draft', id: 'branch-test', parts: ['housing_shell'],
+      frame: id, bounds: [100, 80, 50], ports: [{ id: 'mount', mate: id + '/top', spec: '4xM4' }],
+      checks: ['外包络 ≤ 100×80×50'], brief: '非标外壳' })
+    assert.equal(order.file, board)
+    const disk = JSON.parse(readFileSync(board, 'utf8'))
+    assert.equal(disk.parts[0].desc, 'branch test')
+    assert.equal(disk.design.orders.some(o => o.id === 'branch-test'), true)
+    assert.match((await run('draft_export', args)).error.message, /拒绝覆盖/)
+    assert.deepEqual(JSON.parse(readFileSync(board, 'utf8')), disk)
+    assert.deepEqual(readFileSync(original), bytes)
+    assert.equal(statSync(original).mtimeMs, before.mtimeMs)
+    t.diagnostic([original, bytes.length + ' bytes', peek.count + ' parts', peek.linkCount + ' links', '43 → 44'].join(' | '))
+  })
+
+  test('工作区 .draftboard 路径读写闭环：保留长 ID 与扩展特征，只读不落缓存、写入原地递增 rev', async () => {
+    const home = mkdtempSync(path.join(tmpdir(), 'draft-file-rt-'))
+    const ws = mkdtempSync(path.join(tmpdir(), 'draft-file-rt-ws-'))
+    const before = process.env.DSH_HOME
+    process.env.DSH_HOME = home
+    try {
+      const { apply } = await import('./tools.js')
+      const { ctx, tools } = makeToolHost(home, ws)
+      apply(ctx, { inlineImages: 'never' })
+      const exec = { agent: { id: 'sess-file-rt' } }
+      const rel = 'reports/long-id-board.draftboard'
+      const abs = path.join(ws, rel)
+      mkdirSync(path.dirname(abs), { recursive: true })
+      const base = normalize({
+        title: '长 ID 与扩展特征板',
+        parts: [
+          {
+            id: 'PWR_degum_bracket_base',
+            label: '电机座底板',
+            shape: 'plate',
+            dims: [120, 80, 10],
+            at: [0, 0, 5],
+            features: [
+              { id: 'opt_window', kind: 'pocket', size: [40, 18], at: [0, 0], through: true, depth: 10 },
+              { id: 'mount-22', kind: 'counterbore', atXZ: [10, 0], dia: 4.5, headDia: 8, headDepth: 6 },
+            ],
+          },
+          {
+            id: 'Z1_rocker_O2_retainer_L',
+            label: '左挡圈',
+            shape: 'cylinder',
+            dims: [38, 2],
+            at: [0, 0, 20],
+            features: [{ id: 'retainer', kind: 'retaining_arc', ID: 25, OD: 38, through: true, depth: 2 }],
+          },
+        ],
+        links: [{ a: 'PWR_degum_bracket_base', b: 'Z1_rocker_O2_retainer_L', kind: 'bolt' }],
+      })
+      assert.equal(base.ok, true, JSON.stringify(base.error))
+      assert.equal(base.board.parts[0].id, 'PWR_degum_bracket_base')
+      assert.equal(base.board.parts[1].id, 'Z1_rocker_O2_retainer_L')
+      base.board.rev = 43
+      writeFileSync(abs, draftFileText(base.board))
+
+      // 只读工具不写 boardDir
+      const peek1 = await tools.get('draft_peek').execute({ board: rel, show_image: false }, exec)
+      assert.equal(peek1.ok, true)
+      assert.deepEqual([peek1.rev, peek1.count, peek1.linkCount], [43, 2, 1])
+      const chk = await tools.get('draft_check').execute({ board: rel }, exec)
+      assert.equal(chk.ok, true)
+      assert.equal(chk.rev, 43)
+      const anim = await tools.get('draft_animate').execute({ board: rel }, exec)
+      assert.equal(anim.ok, true)
+      const probe = await tools.get('draft_probe').execute({ board: rel, task: 'realize' }, exec)
+      assert.equal(probe.ok, true)
+      assert.equal(existsSync(path.join(home, 'draft', 'boards')), false, '只读访问 .draftboard 不应写内部板目录')
+
+      // draft_patch 原地回写并递增 rev，保留 23 字符 ID 和扩展特征
+      const patched = await tools.get('draft_patch').execute({
+        board: rel,
+        parts: [{ id: 'PWR_degum_bracket_base', desc: 'patched via file board' }],
+        note: 'rev44',
+      }, exec)
+      assert.equal(patched.ok, true, JSON.stringify(patched.error))
+      assert.equal(patched.rev, 44)
+      assert.equal(patched.file, abs)
+      assert.equal(patched.workspace?.status, 'saved')
+      const disk = JSON.parse(readFileSync(abs, 'utf8'))
+      assert.equal(disk.rev, 44)
+      assert.equal(disk.parts[0].id, 'PWR_degum_bracket_base')
+      assert.equal(disk.parts[0].desc, 'patched via file board')
+      assert.equal(disk.parts[0].features.some((f) => f.kind === 'pocket'), true)
+      assert.equal(disk.parts[0].features.some((f) => f.kind === 'counterbore'), true)
+      assert.equal(disk.parts[1].features.some((f) => f.kind === 'retaining_arc'), true)
+      assert.equal(disk.links.length, 1)
     } finally {
       if (before === undefined) delete process.env.DSH_HOME
       else process.env.DSH_HOME = before

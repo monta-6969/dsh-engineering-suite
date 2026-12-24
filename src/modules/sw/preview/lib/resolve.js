@@ -3,8 +3,7 @@
  *
  * 关键事实：
  * - .sldprt/.sldasm 是 SolidWorks 容器，本插件不解析；约定用 STEP 预览。
- *   一个 STEP 都找不到时，如果 sw-mcp 里有这个设计的草图记录，就降级成 `meshSource:'sketch-only'`
- *   （只画草图轮廓，没有实体），而不是硬失败 —— 只有草图、零实体的零件永远导不出 STEP。
+ *   原生件优先使用按模型路径登记的快照，随后匹配同名、相似 STEP。
  * - .step/.stp 走 python + OCCT；.stl/.obj 由 node 直接解析。
  * - 预览面板传来的 path **可能是相对路径**（DSH 的 session 资源地址里就是相对工作区的），
  *   宿主必须能补全，否则真实场景直接不可用。补全来源见 lib/paths.js。
@@ -20,7 +19,8 @@ import {
   isAbsoluteFsPath,
   rememberResolvedPath,
 } from './paths.js';
-import { readSketchesForPath } from './sketches.js';
+import { liveDir, readJson, sidecarDir, modelId } from '../../../sw-runner/live.js';
+import { workspace, inside } from '../../../sw-runner/paths.js';
 
 export const MESH_EXTENSIONS = Object.freeze(['.step', '.stp', '.stl', '.obj']);
 export const NATIVE_EXTENSIONS = Object.freeze(['.sldprt', '.sldasm']);
@@ -62,8 +62,6 @@ export const MAX_MAX_TRIANGLES = 5000000;
 /** 同名 STEP 比原生件旧超过这个时间，就提示「STEP 可能已过期」。 */
 export const STALE_STEP_THRESHOLD_MS = 60000;
 
-const NO_MESH_SOURCE_HINT =
-  '让 agent 执行 deliver kind="step" designId=<设计ID> 导出 STEP，或把同名 .step 放到该目录再重试';
 
 /** fs.stat 的静默版本：不存在/无权限都返回 null，不抛错。 */
 export async function statSafe(target) {
@@ -142,6 +140,8 @@ export async function findSiblingStep(requestedPath) {
     const entryExt = extensionOf(entry.name);
     if (!STEP_EXTENSIONS.includes(entryExt)) continue;
     if (baseNameLower(entry.name) !== baseName) continue;
+    const info = await statSafe(path.join(dir, entry.name));
+    if (!info?.isFile() || !info.size) continue;
     matches.push({
       fullName: entry.name,
       rank: entryExt === '.step' ? 0 : 1,
@@ -269,6 +269,16 @@ export async function completeFilePath(requestedPath, { base = '' } = {}) {
     }
   }
 
+  if (!base) {
+    const joined = path.resolve(workspace, received);
+    if (inside(workspace, joined) && (await statSafe(joined))?.isFile())
+      return { ok:true, path:joined, completed:true, source:'workspace' };
+    const live = await readJson(path.join(liveDir(), 'index.json'));
+    const matches = (live?.items || []).filter(row => row.name?.toLowerCase() === baseName?.toLowerCase());
+    if (matches.length === 1 && (await statSafe(matches[0].modelPath))?.isFile())
+      return { ok:true, path:matches[0].modelPath, completed:true, source:'live' };
+  }
+
   // 2) 按文件名在 project 记录 / 最近索引里找真实存在的绝对路径
   const found = await findPathByBaseName(received);
   if (found) {
@@ -292,7 +302,7 @@ export async function completeFilePath(requestedPath, { base = '' } = {}) {
     `需要绝对路径，收到的是：${received}` +
       (baseName && baseName !== received ? `（文件名 ${baseName} 也没在 project 记录/最近索引里找到）` : '（也没在 project 记录/最近索引里找到同名文件）'),
     '期望形态：C:\\work\\part.STEP（盘符 + 目录 + 文件名）。可以先用资源面板确认文件的完整路径，' +
-      '或让 agent 用 deliver kind="step" 导出到已知目录后再打开',
+      '或从文件树重新选择模型。',
     { received, expected: 'C:\\work\\part.STEP', completed: false },
   );
 }
@@ -301,12 +311,7 @@ export async function completeFilePath(requestedPath, { base = '' } = {}) {
 
 /**
  * 解析一个请求路径。
- * 成功：
- *   { ok:true, path, format, meshSource:'step'|'sibling-step'|'fallback-step'|'stl'|'obj'|'sketch-only',
- *     sibling:string|null, bytes, mtimeMs, hints:string[], designId:string, completed:boolean }
- *   `sketch-only`（新增）：原生件但没有任何 STEP，而 sw-mcp 里能读到草图 —— 只能画草图轮廓，
- *   没有实体；多了 `deliver`（可直接复制的下一步）与 `sketch:{designId,sketchCount,polylineCount,url,solidBodies}`。
- * 失败：{ ok:false, code:'NO_MESH_SOURCE'|'UNSUPPORTED'|'NOT_FOUND', message, hint, received? }
+ * 原生件没有 STEP 时返回 NO_PREVIEW_SIDECAR 和可供只读生成的路径。
  */
 export async function resolveSource(requestedPath, options = {}) {
   const completed = await completeFilePath(requestedPath, options);
@@ -331,7 +336,7 @@ export async function resolveSource(requestedPath, options = {}) {
     return fail(
       'UNSUPPORTED',
       `暂不支持 ${extension || '(无扩展名)'} 文件：${path.basename(normalized)}`,
-      '支持 .step/.stp/.stl/.obj；SolidWorks 原生件 .sldprt/.sldasm 需要同目录同名 .step/.stp',
+      '支持 .step/.stp/.stl/.obj；SolidWorks 原生件 .sldprt/.sldasm 可生成只读快照',
     );
   }
 
@@ -340,15 +345,22 @@ export async function resolveSource(requestedPath, options = {}) {
 
   if (NATIVE_EXTENSIONS.includes(extension)) {
     const nativeLabel = extension.slice(1).toUpperCase();
+    const sidecar = await sidecarFor(normalized, stat);
+    if (sidecar) {
+      void rememberResolvedPath(normalized);
+      return {ok:true, path:normalized, format:extension.slice(1), meshSource:'sidecar-step', ...sidecar,
+        completed:!!completed.completed, designId, canGenerate:true,
+        hints:[...notes, ...(sidecar.stale ? ['原生模型已更新，当前显示上次快照。'] : [])]};
+    }
     const sibling = await findSiblingStep(normalized);
     if (sibling) {
       const siblingStat = await statSafe(sibling);
       if (!siblingStat || !siblingStat.isFile()) {
-        return fail('NO_MESH_SOURCE', `同名 STEP 存在但读不到：${sibling}`, NO_MESH_SOURCE_HINT);
+        return fail('NO_PREVIEW_SIDECAR', '同名 STEP 无法读取', '可在后台刷新预览。', { path:normalized, canGenerate:true });
       }
       const hints = [
         `${nativeLabel} 本身不能解析，已使用同名 ${path.extname(sibling).toUpperCase()}`,
-        '模型改动后请重新导出 STEP，缓存按 STEP 的体积与修改时间失效',
+        '模型改动后可在后台刷新预览',
         ...notes,
       ];
       appendStaleHint(hints, stat, siblingStat, nativeLabel, path.basename(sibling));
@@ -357,7 +369,7 @@ export async function resolveSource(requestedPath, options = {}) {
         ok: true,
         path: normalized,
         format: extension.slice(1),
-        meshSource: 'sibling-step',
+        meshSource: 'sibling-step', stale: stat.mtimeMs > siblingStat.mtimeMs, canGenerate:true,
         sibling,
         bytes: siblingStat.size,
         mtimeMs: roundMs(siblingStat.mtimeMs),
@@ -372,7 +384,7 @@ export async function resolveSource(requestedPath, options = {}) {
     if (fallback) {
       const hints = [
         `未找到同名 STEP，使用最接近的 ${fallback.name}（文件名相似度 ${Math.round(fallback.similarity * 100)}%）`,
-        '这是按文件名相似度 + 修改时间猜的，模型可能不是同一个零件：确认无误后让 agent 导出正式的同名 STEP',
+        '这是按文件名相似度 + 修改时间猜的，模型可能不是同一个零件：可在后台生成该模型的预览',
         `候选 STEP 修改时间：${fmtTime(fallback.mtimeMs)}，大小 ${fmtBytes(fallback.bytes)}`,
         ...notes,
       ];
@@ -382,7 +394,7 @@ export async function resolveSource(requestedPath, options = {}) {
         ok: true,
         path: normalized,
         format: extension.slice(1),
-        meshSource: 'fallback-step',
+        meshSource: 'fallback-step', stale: stat.mtimeMs > fallback.mtimeMs, canGenerate:true,
         sibling: fallback.path,
         bytes: fallback.bytes,
         mtimeMs: fallback.mtimeMs,
@@ -393,36 +405,10 @@ export async function resolveSource(requestedPath, options = {}) {
       };
     }
 
-    // 第四级：没有任何 STEP。先看能不能降级成「草图视图」——只有草图、零实体的零件
-    // （例如 fracture-section-01）**永远导不出 STEP 几何**，对它推「执行 deliver 导出 STEP」
-    // 是死循环。所以只要 sw-mcp 里有这个设计的草图记录，就返回 ok:true + meshSource:'sketch-only'，
-    // 让客户端把草图轮廓画出来，而不是甩一块红字失败卡。
-    const sketchOnly = await probeSketchOnly(normalized, designId, nativeLabel, stat);
-    if (sketchOnly) {
-      void rememberResolvedPath(normalized);
-      return sketchOnly;
-    }
-
-    // 第五级：连草图都读不到 —— 给出可直接复制的下一步 + 原生件的时间/大小，便于 agent 判断
-    const deliver = `deliver kind="step" designId=${designId || '<设计ID>'}`;
-    return fail(
-      'NO_MESH_SOURCE',
-      `${nativeLabel} 是 SolidWorks 原生格式，无法直接解析；同目录也没有可用的 .step/.stp`,
-      `${NO_MESH_SOURCE_HINT}\n可直接复制的下一步：${deliver}\n` +
-        `或把同名 .step 放到：${path.dirname(normalized)}\n` +
-        `${path.basename(normalized)} 现状：修改时间 ${fmtTime(roundMs(stat.mtimeMs))}，大小 ${fmtBytes(stat.size)}`,
-      {
-        designId,
-        deliver,
-        directory: path.dirname(normalized),
-        native: {
-          path: normalized,
-          bytes: stat.size,
-          mtimeMs: roundMs(stat.mtimeMs),
-          updatedAt: fmtTime(roundMs(stat.mtimeMs)),
-        },
-      },
-    );
+    return fail('NO_PREVIEW_SIDECAR', '此模型还没有 3D 预览',
+      '后台只读打开原生模型，生成 STEP 预览后关闭。', {
+        path: normalized, canGenerate: true, designId, native: {path: normalized, bytes: stat.size, mtimeMs: stat.mtimeMs},
+      });
   }
 
   const format = extension === '.stp' ? 'step' : extension.slice(1);
@@ -443,89 +429,15 @@ export async function resolveSource(requestedPath, options = {}) {
   };
 }
 
-/**
- * 原生件没有任何 STEP 时的最后一级：能不能降级成「草图视图」？
- *
- * 判据：sw-mcp 的 project 记录里能读出**至少一条有坐标的草图折线**。
- * 读不出来（没有 designId / 没有 project json / features 里没有 sketch / 只有参数没有坐标）
- * 一律返回 null，交回给调用方走原来的 NO_MESH_SOURCE 失败 —— 这样既有测试断言的失败路径
- * 与文案一个字节都不变，只是「有草图可看」的真实场景不再硬失败。
- *
- * @returns {Promise<null|{ok:true, path:string, format:string, meshSource:'sketch-only', ...}>}
- */
-async function probeSketchOnly(normalized, designId, nativeLabel, stat) {
-  let payload;
-  try {
-    payload = await readSketchesForPath(normalized);
-  } catch {
-    return null;
-  }
-  if (!payload || payload.ok !== true) return null;
-  const sketches = Array.isArray(payload.sketches) ? payload.sketches : [];
-  const drawable = sketches.filter(
-    (item) => item && Array.isArray(item.polylines) && item.polylines.some((line) => line && Array.isArray(line.points) && line.points.length >= 2),
-  );
-  if (drawable.length === 0) return null;
-
-  let polylineCount = 0;
-  for (const sketch of drawable) polylineCount += sketch.polylines.length;
-  const resolvedDesignId = payload.designId || designId || '';
-  const deliver = `deliver kind="step" designId=${resolvedDesignId || '<设计ID>'}`;
-  const nativeBytes = roundMs(stat && stat.size);
-  const nativeMtime = roundMs(stat && stat.mtimeMs);
-
-  const hints = [
-    `${nativeLabel} 是 SolidWorks 原生格式，本身不能解析；同目录也没有可用的 .step/.stp`,
-    `当前先把草图轮廓画给你看：${drawable.length} 条草图 / ${polylineCount} 条折线（来源 sw-mcp 设计记录 ${resolvedDesignId || '未知'}）`,
-    '草图视图里没有实体：面/边/点拾取、剖切、封盖、三点取样都不可用，只能看轮廓与尺寸',
-  ];
-  if (!shapesIntoBody(payload)) {
-    hints.push(
-      '这个设计只有草图（零实体，bodies=0），**导不出 STEP 几何**：不要反复让 agent 执行 deliver，除非先在 SOLIDWORKS 里把草图拉伸成实体',
-    );
-  } else {
-    hints.push(`想看到实体请让 agent 执行 ${deliver} 导出 STEP，或把同名 .step 放到：${path.dirname(normalized)}`);
-  }
-  hints.push(`${path.basename(normalized)} 现状：修改时间 ${fmtTime(nativeMtime)}，大小 ${fmtBytes(nativeBytes)}`);
-
-  return {
-    ok: true,
-    path: normalized,
-    format: extensionOf(normalized).slice(1),
-    meshSource: 'sketch-only',
-    sibling: null,
-    bytes: nativeBytes,
-    mtimeMs: nativeMtime,
-    hints,
-    designId: resolvedDesignId,
-    completed: false,
-    deliver,
-    sketch: {
-      designId: resolvedDesignId,
-      sketchCount: drawable.length,
-      polylineCount,
-      // 客户端不用自己再拼 URL，直接用这个可以 GET 到同一份数据
-      url: `/sw3d/sketches?path=${encodeURIComponent(normalized)}`,
-      // 非草图特征数（extrude/cut/…）：0 = 零实体件，deliver 对它没用
-      solidFeatureCount: solidFeatureCountOf(payload),
-    },
-  };
-}
-
-/** 非草图特征数：有 extrude/cut/… 才可能导出 STEP 几何。 */
-function solidFeatureCountOf(payload) {
-  const features = payload && Array.isArray(payload.features) ? payload.features : null;
-  if (features) return features.filter((feature) => feature && feature.kind && feature.kind !== 'sketch').length;
-  // /sw3d/sketches 的响应里 featureCount 就是「非草图特征数」
-  return payload && Number.isFinite(Number(payload.featureCount)) ? Number(payload.featureCount) : 0;
-}
-
-/**
- * 这个设计到底有没有「能变成实体」的特征？
- * 有 → 只是还没导出 STEP（deliver 有意义）；没有 → 零实体件，对它是死循环。
- */
-function shapesIntoBody(payload) {
-  return solidFeatureCountOf(payload) > 0;
+export async function sidecarFor(file, native) {
+  const dir = sidecarDir(file), sibling = path.join(dir, 'preview.step');
+  const [row, step] = await Promise.all([readJson(path.join(dir, 'preview.json')), statSafe(sibling)]);
+  if (!row || row.id !== modelId(file) || !step?.isFile() || !step.size) return null;
+  if (!row.previewStepPath || path.relative(sibling,row.previewStepPath)) return null;
+  const stale = !!row.previewWarning || row.nativeSize !== native.size ||
+    Math.trunc(row.nativeMtimeMs) !== Math.trunc(native.mtimeMs);
+  return { sibling, bytes:step.size, mtimeMs:roundMs(step.mtimeMs), stale,
+    updatedAt:row.updatedAt, previewWarning:row.previewWarning, summary:stale ? null : row.summary };
 }
 
 function appendStaleHint(hints, nativeStat, stepStat, nativeLabel, stepName) {

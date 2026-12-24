@@ -20,12 +20,16 @@ import {
   scheduleOf,
   SCHEDULE_UNSET,
 } from './host.js'
-import { hostRejection, isTrustedLoopback as isTrusted, writeJson } from '../../shared/http-guard.js'
+import { checkLoopbackAccess, writeJson } from '../../shared/http-guard.js'
 import { normalizeGaze, writeGaze } from './gaze.js'
 
 export const name = 'freecad-draft'
 
-export const inject = ['webServer', 'connection']
+// `connection.admit()` verifies the browser login through
+// `connection.authentication`. Cordis checks that nested read against the
+// context `connection` was read from, so it must be declared here too;
+// otherwise hostRejection() catches the throw and fails closed to 403.
+export const inject = ['webServer', 'connection', 'connection.authentication']
 
 const ROUTES = '/api/freecad-draft'
 const WORKER_FILE = new URL('./worker.js', import.meta.url)
@@ -203,8 +207,7 @@ export function apply(ctx, rawConfig) {
         kind: 'exact',
         path: `${ROUTES}/state`,
         handler: async (request, response) => {
-          if (hostRejection(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
-          if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
+          if (checkLoopbackAccess(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
           const url = new URL(request.url || '/', 'http://localhost')
           const wanted = String(url.searchParams.get('board') || '')
@@ -251,8 +254,7 @@ export function apply(ctx, rawConfig) {
         kind: 'exact',
         path: `${ROUTES}/worker.js`,
         handler: async (request, response) => {
-          if (hostRejection(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
-          if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
+          if (checkLoopbackAccess(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
           // 渲染 Worker 的源码：由 build.mjs 从 core.js 生成，改了内核跑一次 node build.mjs 就生效。
           let text
@@ -277,8 +279,7 @@ export function apply(ctx, rawConfig) {
         kind: 'exact',
         path: `${ROUTES}/events`,
         handler: (request, response) => {
-          if (hostRejection(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
-          if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
+          if (checkLoopbackAccess(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
           response.writeHead(200, {
             'content-type': 'text/event-stream; charset=utf-8',
@@ -306,8 +307,7 @@ export function apply(ctx, rawConfig) {
         kind: 'exact',
         path: `${ROUTES}/remove`,
         handler: async (request, response) => {
-          if (hostRejection(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
-          if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
+          if (checkLoopbackAccess(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'POST') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
           let body = ''
           for await (const chunk of request) {
@@ -346,8 +346,7 @@ export function apply(ctx, rawConfig) {
         kind: 'exact',
         path: `${ROUTES}/board`,
         handler: async (request, response) => {
-          if (hostRejection(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
-          if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
+          if (checkLoopbackAccess(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
           const url = new URL(request.url || '/', 'http://localhost')
           const key = String(url.searchParams.get('board') || '')
@@ -376,8 +375,7 @@ export function apply(ctx, rawConfig) {
         kind: 'exact',
         path: `${ROUTES}/image`,
         handler: async (request, response) => {
-          if (hostRejection(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
-          if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
+          if (checkLoopbackAccess(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'GET') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
           const url = new URL(request.url || '/', 'http://localhost')
           const key = String(url.searchParams.get('board') || '')
@@ -432,8 +430,7 @@ export function apply(ctx, rawConfig) {
         kind: 'exact',
         path: `${ROUTES}/gaze`,
         handler: async (request, response) => {
-          if (hostRejection(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
-          if (!isTrusted(request)) return writeJson(response, 403, { ok: false, message: 'forbidden' })
+          if (checkLoopbackAccess(ctx, request) !== undefined) return writeJson(response, 403, { ok: false, message: 'forbidden' })
           if (request.method !== 'POST') return writeJson(response, 405, { ok: false, message: 'method not allowed' })
           let body = ''
           for await (const chunk of request) {

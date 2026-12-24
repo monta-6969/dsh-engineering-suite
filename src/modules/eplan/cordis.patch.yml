@@ -103,7 +103,7 @@
           #    而安装目录装的时候才知道。mcp-link.js 在装配时按自身位置算出来，
           #    再用 ctx.plugin 挂上客户端 —— 写死路径只有作者那台机器能跑。
           - id: mcp-eplan
-            name: 'dsh-eplan/preset/mcp-link.js'
+            name: 'dsh-engineering-suite/modules/eplan/preset/mcp-link.js'
           # 3) 只读文件能力：读参考图与知识文件。
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
@@ -117,35 +117,35 @@
             name: '@deepseek-ai/dsh-tool-ask-user'
           # 5) 按需加载的绘图技能：注册在本预设作用域，其它模式看不到。
           - id: skill-docs
-            name: 'dsh-eplan/preset/skill-docs.js'
+            name: 'dsh-engineering-suite/modules/eplan/preset/skill-docs.js'
           # 6) 经验手册检索：一份 Markdown，按关键词命中一条。
           - id: knowledge-tool
-            name: 'dsh-eplan/preset/knowledge-tool.js'
+            name: 'dsh-engineering-suite/modules/eplan/preset/knowledge-tool.js'
           # 7) 遮掉宿主注入的无关段落：提示词只留一份。
           - id: prompt-surface
-            name: 'dsh-eplan/preset/prompt-surface.js'
+            name: 'dsh-engineering-suite/modules/eplan/preset/prompt-surface.js'
           - id: restrict-tools
-            name: 'dsh-eplan/preset/restrict-tools.js'
+            name: 'dsh-engineering-suite/modules/eplan/preset/restrict-tools.js'
           # 8) 开工注入：环境事实一次给全，模型不再自己侦察。
           - id: bootstrap
-            name: 'dsh-eplan/preset/bootstrap.js'
+            name: 'dsh-engineering-suite/modules/eplan/preset/bootstrap.js'
           # 9) 目标与经验。
           - id: command-goal
             name: '@deepseek-ai/dsh-command-goal'
           - id: tool-goal
             name: '@deepseek-ai/dsh-tool-goal'
           - id: experience-nudge
-            name: 'dsh-eplan/preset/experience-nudge.js'
+            name: 'dsh-engineering-suite/modules/eplan/preset/experience-nudge.js'
           # 10) 看懂录屏：发送时就换成摘要（阶段 + 逐张图 + 讲解）。
           - id: video-digest
-            name: 'dsh-eplan/preset/video-digest.js'
+            name: 'dsh-engineering-suite/modules/eplan/preset/video-digest.js'
           - id: video-tool
-            name: 'dsh-eplan/preset/video-tool.js'
+            name: 'dsh-engineering-suite/modules/eplan/preset/video-tool.js'
           # 10b) 模型线路每条回复最多 8 张新图（最后一条 assistant 之后）是硬限制：
           #      进入模型前就把摘要/附件里超出的图换成路径文字，工具结果那条路继续数，别让整轮 400。
           #      2026-11-30 session-73adbb3e：三段录屏各 4 张 = 12 张，整轮 INVALID_REQUEST。
           - id: image-budget
-            name: 'dsh-eplan/preset/image-budget.js'
+            name: 'dsh-engineering-suite/modules/eplan/preset/image-budget.js'
           # 11) 审查子代理：需要时用一个空上下文子代理对照参考图挑差异。
           - id: tool-subagent
             name: '@deepseek-ai/dsh-tool-subagent'

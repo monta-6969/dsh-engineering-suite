@@ -28,8 +28,12 @@ namespace EplanMcp.Bridge
         /// <summary>一次 IPC 往返最多等多久。EPLAN 的导出类操作会慢一些。</summary>
         private const int DefaultTimeoutMs = 120000;
 
-        /// <summary>引导脚本和桥接器共用的状态目录。</summary>
-        private static readonly string StateDir = @"C:\Users\Public\EPLAN\Data\eplan-mcp";
+        /// <summary>
+        /// 引导脚本和桥接器共用的状态目录：当前用户的 %LOCALAPPDATA%\eplan-mcp。
+        /// S-1：以前是 Public\EPLAN\Data\eplan-mcp（本机其他用户可能可写，
+        /// 能伪造/抢答 IPC 请求）。引导脚本里有同一份目录推导逻辑，必须同步。
+        /// </summary>
+        private static readonly string StateDir = IpcLayout.StateDir;
 
         private static readonly object WriteLock = new object();
         private static EplanRemoteClient _client;
@@ -282,7 +286,8 @@ namespace EplanMcp.Bridge
                 throw new EplanBridgeException("INSTALL_FAILED",
                     "RegisterScript 执行了，但 EplanMcpRun 仍不可用。" +
                     (message == null ? "" : " EPLAN 返回：" + message) +
-                    @" 请查看 C:\Users\Public\EPLAN\Data\eplan-mcp\bootstrap.log 和 EPLAN 日志（EplLog.eldb）。",
+                    " 请查看 " + Path.Combine(StateDir, "bootstrap.log") + " 和 EPLAN 日志（EplLog.eldb）。" +
+                    "如果 EPLAN 里注册的还是旧版引导脚本（IPC 在 Public 目录），需要重新运行 native/script/prepare-install.ps1 并用 install 注册最新脚本。",
                     Json.Write(result));
             }
 
@@ -708,7 +713,8 @@ namespace EplanMcp.Bridge
         /// </summary>
         private static JsonValue SendThroughIpcCore(EplanRemoteClient client, string payload, int timeoutMs)
         {
-            string ipcDir = Path.Combine(StateDir, "ipc");
+            // S-1：仅当前用户的 %LOCALAPPDATA%\eplan-mcp\ipc（不再是 Public 共享目录）。
+            string ipcDir = IpcLayout.IpcDir;
             Directory.CreateDirectory(ipcDir);
 
             // 发请求之前先看一眼有没有模态框挡着。
@@ -735,17 +741,29 @@ namespace EplanMcp.Bridge
                     "模态对话框会占住 EPLAN 主线程，所有 API 调用都会一起卡住。");
             }
 
-            string requestId = Guid.NewGuid().ToString("N");
-            string replyPath = Path.Combine(ipcDir, "reply-" + requestId + ".json");
-            string requestPath = Path.Combine(ipcDir, "request.json");
+            // S-1：每次请求一个 128 位随机 requestId（32 位小写 hex），请求文件名
+            // request-<id>.json、响应文件名 reply-<id>.json 都由它派生；脚本只认这个形状。
+            string requestId = IpcLayout.NewToken();
+            string replyPath = IpcLayout.ReplyPath(ipcDir, requestId);
+            string requestPath = IpcLayout.RequestPath(ipcDir, requestId);
+            if (!IpcLayout.IsInside(ipcDir, replyPath) || !IpcLayout.IsInside(ipcDir, requestPath))
+                throw new EplanBridgeException("IPC_BAD_PATH", "IPC 请求/响应路径越出了私有 IPC 目录。", null);
 
-            // 请求文件得带上 id，脚本靠它命名响应文件。
-            JsonValue envelope = Json.Parse(payload);
+            // 顺手清掉上次崩溃/超时留下的旧 IPC 文件（10 分钟以上），避免堆积。
+            CleanupStaleIpcFiles(ipcDir, 10 * 60);
+
+            // 请求文件格式（S-1）：第一行是 requestId，其后是 JSON 信封。
+            // 引导脚本校验「第一行 == 文件名 token」后才把后面的 JSON 交给宿主；
+            // 这样不依赖 JSON 成员顺序，响应路径也只用校验过的 token 拼。
+            JsonValue source = Json.Parse(payload);
+            JsonValue envelope = JsonValue.NewObject();
             envelope.Set("id", requestId);
-            string requestText = Json.Write(envelope);
+            envelope.Set("op", source["op"]);
+            envelope.Set("args", source["args"]);
+            string requestText = requestId + "\n" + Json.Write(envelope);
 
             // 先写临时文件再改名，避免脚本读到半个文件。
-            string tempRequest = requestPath + ".tmp";
+            string tempRequest = IpcLayout.RequestTempPath(ipcDir, requestId);
             File.WriteAllText(tempRequest, requestText, new UTF8Encoding(false));
             if (File.Exists(requestPath)) File.Delete(requestPath);
             File.Move(tempRequest, requestPath);
@@ -799,13 +817,30 @@ namespace EplanMcp.Bridge
                         throw new EplanBridgeException("HOST_BAD_REPLY", "读不到 EPLAN 的响应文件: " + replyPath, null);
                     }
 
-                    try { return Json.Parse(text); }
+                    // S-1：响应必须是 {"id":"<本次 requestId>","reply":{...}}；
+                    // id 对不上就丢弃（防抢答/错配），不能把别的请求的结果当成本次结果。
+                    JsonValue wrapped;
+                    try { wrapped = Json.Parse(text); }
                     catch (Exception ex)
                     {
                         throw new EplanBridgeException("HOST_BAD_REPLY",
                             "EPLAN 返回的 JSON 无法解析: " + ex.Message,
                             text.Length > 2000 ? text.Substring(0, 2000) : text);
                     }
+                    string replyId = wrapped["id"].AsString(null);
+                    if (!string.Equals(replyId, requestId, StringComparison.Ordinal))
+                    {
+                        throw new EplanBridgeException("HOST_BAD_REPLY",
+                            "EPLAN 响应里的 requestId 和本次请求不一致（期望 " + requestId + "，收到 " + (replyId ?? "(无)") + "），已丢弃。",
+                            text.Length > 2000 ? text.Substring(0, 2000) : text);
+                    }
+                    JsonValue innerReply = wrapped["reply"];
+                    if (innerReply == null || innerReply.Kind == JsonKind.Null || !innerReply.IsObject)
+                    {
+                        throw new EplanBridgeException("HOST_BAD_REPLY",
+                            "EPLAN 的响应里没有有效的 reply 对象。", text.Length > 2000 ? text.Substring(0, 2000) : text);
+                    }
+                    return innerReply;
                 }
                 System.Threading.Thread.Sleep(25);
             }
@@ -828,7 +863,38 @@ namespace EplanMcp.Bridge
             string hint = BootstrapHint();
             throw new EplanBridgeException("EPLAN_TIMEOUT",
                 "等了 " + timeoutMs + " 毫秒，EPLAN 没有返回结果。" + hint,
-                "如果重复出现，请检查 C:\\Users\\Public\\EPLAN\\Data\\eplan-mcp\\bootstrap.log 和 EPLAN 日志（EplLog.eldb）。");
+                "如果重复出现，请检查 " + Path.Combine(StateDir, "bootstrap.log") +
+                " 和 EPLAN 日志（EplLog.eldb）。如果 EPLAN 里注册的还是旧版引导脚本（IPC 在 Public 目录），" +
+                "重新运行 native/script/prepare-install.ps1 并用 install 注册最新脚本。");
+        }
+
+        /// <summary>
+        /// 清理私有 IPC 目录里超过 minAgeSeconds 的旧请求/响应/临时文件。
+        /// 只删文件名符合 request-/reply-&lt;32位hex&gt;.json(.tmp) 的文件，绝不删别的。
+        /// 调用时持有 IPC 互斥量；只清「旧」文件，不会碰别的进程刚写的新请求。
+        /// </summary>
+        private static void CleanupStaleIpcFiles(string ipcDir, int minAgeSeconds)
+        {
+            try
+            {
+                DateTime cutoff = DateTime.UtcNow.AddSeconds(-minAgeSeconds);
+                foreach (string file in Directory.GetFiles(ipcDir))
+                {
+                    string leaf = Path.GetFileName(file);
+                    string baseName = leaf.EndsWith(".tmp", StringComparison.Ordinal)
+                        ? leaf.Substring(0, leaf.Length - 4)
+                        : leaf;
+                    bool isRequest = IpcLayout.TokenFromFileName(baseName, IpcLayout.RequestPrefix) != null;
+                    bool isReply = IpcLayout.TokenFromFileName(baseName, IpcLayout.ReplyPrefix) != null;
+                    if (!isRequest && !isReply) continue;
+                    try
+                    {
+                        if (File.GetLastWriteTimeUtc(file) < cutoff) File.Delete(file);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
         }
 
 
@@ -1095,7 +1161,9 @@ namespace EplanMcp.Bridge
             {
                 string logPath = Path.Combine(StateDir, "bootstrap.log");
                 if (!File.Exists(logPath))
-                    return " 引导脚本可能从未加载（找不到 bootstrap.log）。";
+                    return " 引导脚本可能从未加载（在 " + logPath + " 找不到 bootstrap.log）。" +
+                           "如果 EPLAN 里注册的还是旧版引导脚本（IPC 在 Public 目录），" +
+                           "请重新运行 native/script/prepare-install.ps1 并用 install 注册最新脚本。";
 
                 string[] lines = File.ReadAllLines(logPath, Encoding.UTF8);
                 for (int i = lines.Length - 1; i >= 0 && i >= lines.Length - 4; i--)

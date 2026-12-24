@@ -20,6 +20,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve, basename, relative, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { prepareBridgeOutput, ensureOutputParent } from './output-paths.mjs'
 import { registerObserveTools } from './tools-observe.mjs'
 import { registerDatumTools, planPlacementComponents } from './tools-datum.mjs'
 import { planSketch, describePlan, sketchBuildCheck } from './geometry-plan.mjs'
@@ -41,8 +42,9 @@ import { LOG_DIR, digestArgs, newCorrelationId, pruneLogs, readEvents, writeEven
 import { DISPATCH } from './catalog/dispatch.generated.mjs'
 import { BrokerClient } from './broker/client.mjs'
 import {
-  bumpRevision, liveRevisionOf, readLiveRecord, recordDeliveryApproval, recordDocumentTitle, recordImage, recordVerify,
+  bumpRevision, liveRevisionOf, readLiveRecord, recordDeliveryApproval, recordDocumentTitle, recordImage, recordVerify, updateLiveRecord,
 } from './review-live.mjs'
+import { imageOriginFor, isMutatingCall, isVerifyCall, takesPictureCall, toolBaseName } from './live-actions.mjs'
 import {
   checkDocumentIdentity, checkSavePath, designIdRequired, isGenericTitle, resolveDesignId as resolveDesignIdOnly,
 } from './review-guard.mjs'
@@ -783,6 +785,7 @@ function callBridge(op, payload = {}, options = {}) {
   const started = Date.now()
   const cid = currentCid()
   const body = withSessionScope(op, payload)
+  prepareBridgeOutput(op, body)
   // 除只读探针外全部走 broker：每个 MCP 会话有自己绑定的实例，不能靠
   // GetActiveObject 去猜「当前活动的是哪个 SOLIDWORKS」。
   // options.broker：个别不在 BROKER_OPS 里的少量 op（deliver 的 close）也要按
@@ -1365,8 +1368,6 @@ const server = new McpServer({ name: 'sw', version: '0.6.0' })
 // 每次都说「这一轮没有留下任何图」，交付被永久拒绝（实测连追 6 次全落空）。
 // 谁看得见事实就谁记账：服务看得到每一次 build / capture，写在这里，插件只读。
 // ---------------------------------------------------------------------------
-const MUTATING_MODEL_ACTIONS = new Set(['build', 'edit', 'create', 'invoke', 'object', 'batch', 'pattern', 'rebuild', 'undo', 'assemble', 'drawing'])
-
 function parseEnvelopeText(result) {
   if (result?.structuredContent && typeof result.structuredContent === 'object') return result.structuredContent
   const text = result?.content?.find((chunk) => chunk?.type === 'text')?.text
@@ -1386,32 +1387,6 @@ function parseEnvelopeText(result) {
 // 就由它把「这一版有几条关系、有没有被拒、有没有悬空端点」写进 live.json。
 // ---------------------------------------------------------------------------
 const RELATION_AUDIT_GAP_LIMIT = 40
-
-function liveStorePath() {
-  return join(DATA_DIR, 'review', 'live.json')
-}
-
-function readLiveStore() {
-  try {
-    const store = JSON.parse(readFileSync(liveStorePath(), 'utf8'))
-    if (store && typeof store === 'object' && store.designs && typeof store.designs === 'object') return store
-  } catch {}
-  return { version: 1, designs: {} }
-}
-
-function writeLiveStore(store) {
-  try {
-    const file = liveStorePath()
-    mkdirSync(join(DATA_DIR, 'review'), { recursive: true })
-    const tmp = `${file}.${process.pid}.tmp`
-    writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8')
-    renameSync(tmp, file)
-    return true
-  } catch {
-    // 记账失败永远不影响工具调用本身。
-    return false
-  }
-}
 
 const MUTATING_RELATION_ACTIONS = new Set(['add', 'remove', 'edit', 'clear', 'apply'])
 
@@ -1464,8 +1439,6 @@ function recordRelationAudit({ designId, documentPath, relationAction, result, r
   if (typeof designId !== 'string' || designId.length === 0) return null
   const summary = summarizeRelationsForAudit(result, relationAction)
   if (summary === null) return null
-  const store = readLiveStore()
-  const previous = store.designs[designId] ?? { designId, revision: 0, images: [] }
   // F2：审计必须带**本设计自己的、可信的** revision。
   //
   // 旧实现回退成 `previous.revision`（live 里该 designId 的旧值）—— 而
@@ -1483,17 +1456,20 @@ function recordRelationAudit({ designId, documentPath, relationAction, result, r
     relationAction: relationAction ?? null,
     revision: stamp,
   }
-  const next = {
-    ...previous,
+  // 与其余 live 写入共用同一把跨进程锁 / 原子读改写：否则这个「读全量 → 只改一项
+  // → 写回」会把别的会话同时记下的图/verify 整个盖掉（S1）。
+  return updateLiveRecord({
+    dataDir: DATA_DIR,
     designId,
-    revision: previous.revision ?? 0,
-    ...(typeof documentPath === 'string' && documentPath.length > 0 ? { documentPath } : {}),
-    relationAudit: audit,
-    updatedAt: new Date().toISOString(),
-  }
-  store.designs[designId] = next
-  writeLiveStore(store)
-  return next
+    update: (previous) => ({
+      ...previous,
+      designId,
+      revision: previous.revision ?? 0,
+      ...(typeof documentPath === 'string' && documentPath.length > 0 ? { documentPath } : {}),
+      relationAudit: audit,
+      updatedAt: new Date().toISOString(),
+    }),
+  })
 }
 
 function trackLive(name, args, envelope) {
@@ -1501,13 +1477,17 @@ function trackLive(name, args, envelope) {
   const designId = envelope.designId ?? args?.designId ?? args?.definition?.designId
   const doc = envelope?.changes?.document
   const documentPath = typeof doc?.path === 'string' && doc.path.length > 0 ? doc.path : undefined
-  // 确定性核对（inspect action="verify"）的结果必须记到 live：PTC 模式下审查门
+  const baseTool = toolBaseName(name)
+  // 确定性核对（qa action="verify"）的结果必须记到 live：PTC 模式下审查门
   // 看不到子调用返回，只能从这里读。**要在下面 failed 早退之前**处理 ——
   // verify failed 恰恰是最要被门看见的那一种（VERIFY_FAILED），不能整条丢掉。
   // 但带 extra.error 的 failed 是工具自己没跑起来（桥接器不在、参数错），
   // 不是「量到了但不对」：那种不能记成 verify failed，否则一次网络抖动就把
   // live.json 里钉死一个假的 VERIFY_FAILED。
-  if (name === 'inspect' && args?.action === 'verify' && envelope?.extra?.error === undefined) {
+  //
+  // 2.0.0 把 verify 从 inspect 拆到了 qa 组；旧代码只看 name === 'inspect'，
+  // 真实的 qa verify 永远不落账。这里按「原工具 + action」判断，qa / inspect 都认。
+  if (isVerifyCall(name, args) && envelope?.extra?.error === undefined) {
     const changes = envelope?.changes ?? {}
     const checks = Array.isArray(changes.checks) ? changes.checks : []
     recordVerify({
@@ -1526,21 +1506,34 @@ function trackLive(name, args, envelope) {
     })
   }
   if (envelope.status === 'failed') return
-  if (name === 'model' && MUTATING_MODEL_ACTIONS.has(args?.action)) {
+  // 2.0.0 的真实写路径：model（含 pattern/helix/sweep/loft）、constraints（relations/
+  // dimensions 写子动作）、assembly（assemble/mate/…/drive）、drawing、advanced_api
+  // （invoke/object/batch）。旧代码只认 name === 'model'，拆组后的写动作全都不 bump。
+  const mutation = isMutatingCall(name, args)
+  if (mutation) {
     const bumped = bumpRevision({ dataDir: DATA_DIR, designId, documentPath })
-    // build output="sketch" 的返回里带关系审计：和 revision 一起记，交付门禁才判得准。
     const changes = envelope?.changes ?? {}
-    if (changes.relationAudit !== undefined || changes.sketch !== undefined) {
+    // ① build output="sketch" 的返回里带关系审计；② constraints relations 的写动作
+    // 在 handler 里先按**旧** revision 落了一次审计（tools-observe），必须在 bump
+    // 之后按新 revision 重记，否则审计永远比几何慢一版。没有可判事实时
+    // recordRelationAudit 返回 null，保留的旧审计会因 revision 过期而被门禁判 stale。
+    const relationBearing = args?.action === 'relations'
+      || changes.relationAudit !== undefined
+      || (changes.sketch !== null && typeof changes.sketch === 'object')
+    if (relationBearing) {
+      const relationAction = args?.action === 'relations'
+        ? (args.relationAction ?? (args.apply === true ? 'apply' : 'list'))
+        : 'build'
       recordRelationAudit({
         designId,
         documentPath,
-        relationAction: 'build',
+        relationAction,
         revision: bumped?.revision,
         result: {
           ...changes,
           relations: changes.sketch?.relations ?? changes.relations,
-          openEnds: changes.sketch?.openEnds,
-          closed: changes.sketch?.closed,
+          openEnds: changes.sketch?.openEnds ?? changes.openEnds,
+          closed: changes.sketch?.closed ?? changes.closed,
         },
       })
     }
@@ -1556,15 +1549,17 @@ function trackLive(name, args, envelope) {
   const imagePath = envelope?.changes?.path
     ?? envelope?.changes?.image?.path
     ?? (Array.isArray(envelope?.artifacts) ? envelope.artifacts.find((item) => item?.kind === 'image')?.path : undefined)
-  const takesPicture = name === 'capture' || name === 'inspect'
+  // 2.0.0 里出图工具包括 capture 与 inspect 原工具拆出来的 qa（compare / snapshot）。
+  // 只看 name === 'capture' || name === 'inspect' 会漏掉 qa.compare/qa.snapshot 的图。
+  const takesPicture = takesPictureCall(name)
   if (takesPicture && typeof imagePath === 'string' && imagePath.length > 0) {
-    recordImage({ dataDir: DATA_DIR, designId, documentPath, imagePath })
+    recordImage({ dataDir: DATA_DIR, designId, documentPath, imagePath, origin: imageOriginFor(name, args) })
   }
   // F4：deliver 成功 = 这一版过了交付门。把审批钉在 live.json 上，之后
-  // `job op=save/export`、`model invoke SaveAs*`、`task` 里的 save/export 才允许。
+  // `job op=save/export`、`advanced_api invoke SaveAs*`、`task` 里的 save/export 才允许。
   // 这是「谁看过这一版」的唯一凭据：宿主侧审查门拦得住 deliver，拦不住这些后门，
   // 但它们都在本进程里执行，所以在这里判。
-  if (name === 'deliver' && envelope.status !== 'failed') {
+  if (baseTool === 'deliver' && envelope.status !== 'failed') {
     const artifact = Array.isArray(envelope?.artifacts)
       ? envelope.artifacts.find((item) => typeof item?.path === 'string' && item.path.length > 0)
       : null
@@ -1587,7 +1582,8 @@ function trackLive(name, args, envelope) {
   }
   // F6 的学习侧：建模类动作的返回里带 document.title，那是本设计**自己**打开/新建的
   // 文档，先记下来。之后的 measure/verify/relations 才有「期望标题」可比。
-  if (name === 'model' && MUTATING_MODEL_ACTIONS.has(args?.action) && typeof doc?.title === 'string') {
+  // 按真实写动作判断：constraints/assembly/drawing/advanced_api 的成功写同样学标题。
+  if (mutation && typeof doc?.title === 'string') {
     recordDocumentTitle({ dataDir: DATA_DIR, designId, title: doc.title, documentPath })
   }
 }
@@ -1952,12 +1948,14 @@ function activateCapability(capability) {
   if (coreToolNames().includes(name)) {
     return { error: fail('ALREADY_CORE', `${name} 是核心工具，启动即注册，不需要激活`, { core: coreToolNames() }) }
   }
+  // registerTool, enable and disable each notify the MCP client once. A second
+  // refresh replaces the tool handles DSH may already have captured for its next step.
+  if (activatedCapabilities.has(name)) return { alreadyActive: true, tools: [name] }
   const existing = toolHandles.get(name)
   if (existing && typeof existing.enable === 'function') {
     existing.enable()
     activatedCapabilities.add(name)
-    server.sendToolListChanged?.()
-    return { alreadyActive: true, tools: [name] }
+    return { activated: [name], tools: [name] }
   }
   const plan = onDemandPlans.get(name)
   if (plan === undefined) {
@@ -1972,8 +1970,6 @@ function activateCapability(capability) {
   }
   const handle = plan()
   activatedCapabilities.add(name)
-  // McpServer.registerTool 自己会发；这里再显式发一次，保证「注册后一定有通知」。
-  server.sendToolListChanged?.()
   return { activated: [name], tools: [name], registered: handle !== undefined }
 }
 
@@ -1990,7 +1986,6 @@ function deactivateCapability(capability) {
   }
   handle.disable()
   activatedCapabilities.delete(name)
-  server.sendToolListChanged?.()
   return { deactivated: [name] }
 }
 
@@ -2065,8 +2060,12 @@ function makeExecutor(name, definition, handler, preGuard) {
           // review/bypass.jsonl 留痕），不是「换个工具再试」。
           // 放在这里而不是各 handler 里：job / task / model(batch) 都能存盘，一处漏掉
           // 就是一条后门。
-          const batchError = name === 'model' && args.action === 'batch' ? modelBatchArgumentError(args.ops) : null
-          if (batchError) return failed({ op: 'model.batch', designId: args.designId, error: batchError })
+          // batch 已迁到 advanced_api（2.0.0 拆分）；两处都要校验，否则 advanced_api
+          // 的非法 ops 会跳过参数检查直接落到桥接器。
+          const batchError = (name === 'model' || name === 'advanced_api') && args.action === 'batch'
+            ? modelBatchArgumentError(args.ops)
+            : null
+          if (batchError) return failed({ op: `${name}.batch`, designId: args.designId, error: batchError })
           const saveCheck = checkSavePath({
             dataDir: DATA_DIR,
             clientId: SW_CLIENT_ID,
@@ -2084,7 +2083,7 @@ function makeExecutor(name, definition, handler, preGuard) {
               code: saveCheck.error.code ?? 'GATE_BYPASS_REFUSED',
             })
             return failed({
-              op: `${name}.${saveCheck.call?.path ?? 'save'}`,
+              op: saveCheck.call?.path ?? `${name}.save`,
               designId: saveCheck.designId ?? args?.designId,
               error: saveCheck.error,
               nextActions: saveCheck.error.code === 'DESIGN_ID_REQUIRED'
@@ -2120,8 +2119,19 @@ function makeExecutor(name, definition, handler, preGuard) {
           const result = await handler(args, extra)
           try {
             trackLive(name, args, parseEnvelopeText(result))
-          } catch {
-            // 记账失败不影响工具本身。
+          } catch (trackingError) {
+            // 记账失败不影响工具本身，但绝不静默：锁超时 / 写盘失败要留下 code，
+            // 否则 live 丢记录时现场只剩「门禁说没有这一版证据」。
+            writeEvent({
+              level: 'warn',
+              tool: name,
+              cid,
+              ms: Date.now() - started,
+              args: digestArgs(args),
+              status: 'tracking-failed',
+              code: trackingError?.code ?? 'LIVE_TRACKING_FAILED',
+              message: String(trackingError?.message ?? trackingError).slice(0, 500),
+            })
           }
           const digest = envelopeDigest(result)
           writeEvent({
@@ -2993,6 +3003,7 @@ server.registerTool(
         case 'export': {
           const catalog = await getCatalog(args.refresh)
           const path = join(DATA_DIR, 'catalog', `export-${Date.now()}.json`)
+          ensureOutputParent(path)
           writeFileSync(path, JSON.stringify(catalog, null, 2), 'utf8')
           return ok(
             envelope({
@@ -3114,7 +3125,7 @@ server.registerTool(
     description: DESCRIPTIONS.model,
     inputSchema: z.object({
       action: z.enum(['create', 'build', 'edit', 'invoke', 'object', 'batch', 'pattern', 'diff', 'kinds', 'rebuild', 'undo', 'assemble', 'mate', 'mateDelete', 'mateLock', 'componentLock', 'componentRotate', 'componentTranslate', 'drawing', 'plan', 'feature', 'helix', 'sweep', 'loft']).default('invoke').describe('要做什么'),
-      definition: z.any().optional().describe('build/plan 用的设计定义（schemaVersion 3）。传对象；也接受以 { 开头的 JSON 字符串（服务会先 JSON.parse，解析失败才按原样报错）'),
+      definition: z.any().optional().describe('build/plan 用的设计定义（schemaVersion 3，单位 mm）。结构：{designId, units:"mm", features:[...]}；草图必须写成独立 {kind:"sketch", id:"s1", plane:0|1|2, primitives:[{shape:"rect"|"circle",...}] 或 curves:[{id,kind:"line"|"arc"|"circle",construction?:bool,params:{...}}], relations:[{type:"coincident"|...,refs:["l1:end","l2:start"]}]}，再用 profile:"s1" 传给 {kind:"extrude"|"cut"|"revolve"|"helix"|"sweep"|"loft",...}（revolve 用 angle 与 axis:"centerline"|"X"|"Y"|"Z"），圆周阵列用 {kind:"pattern", source:"特征id", count, angleDeg, axisPlanes:[1,2]}。传对象，也接受以 { 开头的 JSON 字符串。'),
       output: z.enum(['part', 'sketch']).default('part').describe('build 的产出：part=实体零件（默认）；sketch=只建草图，不拉伸、不用体积判成败'),
       precision: z.enum(['relations', 'coordinate']).default('relations').describe('草图精度：relations（默认，必须有几何关系）或 coordinate（只画坐标草稿，永远 ready:false）'),
       assumptions: z.array(z.any()).optional().describe('plan/build 的未标注尺寸假设（字符串或 {name,value,reason}）；未确认的假设会挡住 build'),
@@ -3499,6 +3510,7 @@ server.registerTool(
                 returned: out?.returned ?? null,
                 saveErrors: out?.saveErrors ?? null,
                 saveWarnings: out?.saveWarnings ?? null,
+                saveFailure: out?.saveFailure ?? null,
                 assembly: out?.assembly ?? null,
               },
               nextActions: mateOk
@@ -3895,7 +3907,8 @@ server.registerTool(
                 component: pending.name,
                 instanceName: pending.instanceName,
               })
-              nameResults.push({ requested: renamed?.requested, resolvedName: renamed?.name, renamed: renamed?.renamed, via: renamed?.via, saved: renamed?.saved })
+              nameResults.push({ requested: renamed?.requested, resolvedName: renamed?.name, renamed: renamed?.renamed, via: renamed?.via,
+                saved: renamed?.saved, saveErrors: renamed?.saveErrors, saveWarnings: renamed?.saveWarnings, saveFailure: renamed?.saveFailure })
               // 回包里的组件名换成落定后的名字：调用方要按名字调 componentRotate。
               for (const row of inserted.inserted ?? []) {
                 if (row && row.name === pending.name) {
@@ -3948,6 +3961,8 @@ server.registerTool(
                 insertedInto,
                 saved,
                 savedBeforeInsert: created?.saved === true,
+                saveErrors: inserted.saveErrors, saveWarnings: inserted.saveWarnings,
+                initialSaveErrors: created.saveErrors, initialSaveWarnings: created.saveWarnings,
                 componentsOnDisk,
                 components: placed,
                 skipped,
@@ -3999,9 +4014,10 @@ server.registerTool(
                 : '图纸上没有任何视图（导出会是空白页）')
                 + (projection.after ? `；投影法 ${projection.after === 'first' ? '第一角' : '第三角'}` : ''),
               designId: args.designId,
-              status: dropped.length ? 'ok' : 'failed',
+              status: dropped.length && (!args.outputPath || drawn.saved === true) ? 'ok' : 'failed',
               changes: {
                 drawing: drawn.drawing,
+                saved: drawn.saved, saveErrors: drawn.saveErrors, saveWarnings: drawn.saveWarnings,
                 dropped,
                 missed: drawn.missed ?? [],
                 palette: drawn.palette ?? [],
@@ -4552,18 +4568,39 @@ server.registerTool(
             const project = designId ? readProject(designId) : null
             const live = designId ? readLiveRecord({ dataDir: DATA_DIR, designId }) : null
             const notes = []
-            let status = null
-            try {
-              status = await callBridge('status')
-            } catch (error) {
-              notes.push('桥接器 status 拿不到：' + (error?.message ?? error) + '（实例可能没起，swap 到 job action="ensure" 再试）')
-            }
+            const brokerEnabled = process.env.SW_MCP_BROKER === '1'
             let documents = []
+            let listOk = false
             try {
               const listed = await callBridge('list')
               documents = Array.isArray(listed?.documents) ? listed.documents : []
+              listOk = true
             } catch (error) {
               notes.push('文档清单拿不到：' + (error?.message ?? error))
+            }
+            let status = null
+            let statusSource = 'bridge'
+            if (brokerEnabled) {
+              // 后台 broker 模式下直连桥接器按设计未绑定（SW_MCP_ALLOW_ACTIVE_OBJECT=0），
+              // 直接调 lockfree status 必然返回假阴性 not-running / not-reachable。
+              // 优先走 broker 读已绑定后台实例的真实状态；仅在 broker 不可用时再退回直连探针。
+              try {
+                status = await sendViaBroker('status', {})
+                statusSource = 'broker'
+              } catch (brokerError) {
+                try {
+                  status = await callBridge('status')
+                  statusSource = 'bridge'
+                } catch (error) {
+                  notes.push('桥接器 status 拿不到（broker：' + (brokerError?.message ?? brokerError) + '；直连：' + (error?.message ?? error) + '）')
+                }
+              }
+            } else {
+              try {
+                status = await callBridge('status')
+              } catch (error) {
+                notes.push('桥接器 status 拿不到：' + (error?.message ?? error) + '（实例可能没起，swap 到 job action="ensure" 再试）')
+              }
             }
             // 「哪一份是前台」只认桥接器给的标记；没有标记且不止一份时不猜（猜错的代价是
             // 在别人的文档上量尺寸）。raw 清单照样返回，调用方自己也能看。
@@ -4641,7 +4678,7 @@ server.registerTool(
                 : `designId=${designId} 登记的是「${binding.registeredTitle ?? binding.registeredPath}」，前台是「${activeTitle ?? activePath}」：先确认要在哪份上量，别在别的文档上改尺寸`)
             }
             if (lastVerify === null) {
-              nextActions.push('还没有验收记录：build 之后跑 inspect action="verify" tiers=[file,geometry,dimensions,positions,topology]（装配再加 assembly）')
+              nextActions.push('还没有验收记录：build 之后跑 qa action="verify" tiers=[file,geometry,dimensions,positions,topology]（装配再加 assembly）')
             } else if (lastVerify.status === 'failed' || (Array.isArray(lastVerify.checks) && lastVerify.checks.some((row) => row?.pass === false))) {
               nextActions.push(`上次 verify（revision ${lastVerify.revision}）有失败项：先看回包里的 expected/actual 改设计，不要换 designId 或重跑碰运气`)
             } else if (lastVerify.status === 'incomplete' || (Array.isArray(lastVerify.unmeasured) && lastVerify.unmeasured.length > 0)) {
@@ -4650,15 +4687,16 @@ server.registerTool(
             if (lastDelivery === null) {
               nextActions.push('还没交付过：verify 通过后 deliver kind="sldprt"，回包里有 bytes/mtimeMs 与落盘的 design.json')
             }
-            if (designId !== null && datums.length === 0) {
-              nextActions.push('要装配定位就先建基准：datum action="create" name=... kind=point|axis|plane|coordSys（名字稳定，重开不变）')
-            }
             if (!activated.includes('assembly') && !activated.includes('assembly_inspect')) {
-              nextActions.push('要动装配：catalog action="activate" capability="assembly"（再加 "assembly_inspect" / "datum"）')
+              nextActions.push('要动装配：catalog action="activate" capability="assembly"（再加 "assembly_inspect" / "qa"）')
             }
 
+            const effectivePid = status?.processId ?? status?.attachedPid ?? broker.boundPid ?? broker.activePid ?? null
+            const effectiveState = status?.ready === true
+              ? 'ready'
+              : (status?.state ?? (listOk && effectivePid ? 'ready' : null))
             const summary = `${activeTitle ?? activePath ?? '无前台文档'}`
-              + `｜实例 ${status?.processId ?? '?'}（${broker.enabled ? 'broker' : 'bridge 直连'}）`
+              + `｜实例 ${effectivePid ?? '?'}（${broker.enabled ? 'broker' : 'bridge 直连'}）`
               + `｜designId ${designId ?? '未指定'}`
               + `｜上次 verify ${lastVerify?.status ?? '无'}`
               + `｜上次交付 ${lastDelivery === null ? '无' : (new Date(lastDelivery.at).toISOString ? '已交付' : '已交付')}`
@@ -4672,11 +4710,14 @@ server.registerTool(
                   documents: documents.map((doc) => ({ title: doc?.title ?? null, path: doc?.path ?? null, active: doc === active })),
                   binding,
                   instance: {
-                    pid: status?.processId ?? null,
-                    state: status?.state ?? null,
-                    message: status?.message ?? null,
-                    runningProcessCount: status?.runningProcessCount ?? null,
+                    pid: effectivePid,
+                    ready: status?.ready === true || (listOk && Boolean(effectivePid)),
+                    state: effectiveState,
+                    revision: status?.revision ?? null,
+                    message: status?.ready === true ? null : (status?.message ?? null),
+                    runningProcessCount: status?.runningProcessCount ?? (broker.instanceCount ?? null),
                     channel: broker.enabled ? 'broker' : 'bridge',
+                    statusSource,
                     broker,
                   },
                   units,
@@ -4735,7 +4776,7 @@ server.registerTool(
           }))
           let instances = []
           try {
-            const registry = JSON.parse(readFileSync(join(DATA_DIR, 'instances.json'), 'utf8'))
+            const registry = JSON.parse(readFileSync(process.env.SW_MCP_INSTANCES_FILE ?? join(DATA_DIR, 'instances.json'), 'utf8'))
             instances = (registry.instances ?? []).map((i) => String(i.pid) + (i.tag ? '/' + i.tag : ''))
           } catch { /* 实例表可有可无 */ }
           return ok(
@@ -5473,6 +5514,11 @@ async function handlePartBuild(args) {
     const definition = normalizeDesign(definitionArg, designId)
     const requestedGear = gearSpecs(definition)
     if (output === 'sketch' && precision !== 'relations') {
+      // 真缺陷（task-20 发现）：下面这两个 build 前校验的 early return 位于
+      // try 内、catch 不会执行 → 已 add 的 activeBuildDesigns 永不删除，之后
+      // 同一 designId 的任何 build 都误报 BUILD_IN_PROGRESS（单飞锁泄漏）。
+      // 校验失败发生在 inFlightBegin 之前，这里只需释放单飞名额。
+      activeBuildDesigns.delete(designId)
       return failed({
         op: 'model.build',
         designId,
@@ -5485,7 +5531,10 @@ async function handlePartBuild(args) {
     const builtDefinition = nativeDefinition ?? expandGearPrimitives(definition)
     // 仅草图：先跑同一份 plan（纯 Node），计划不通过就绝不碰 SOLIDWORKS。
     const plan = output === 'sketch' ? sketchPlanFor(builtDefinition, args) : null
-    if (plan !== null && plan.ready !== true) return planBlockedError(plan, 'model.build')
+    if (plan !== null && plan.ready !== true) {
+      activeBuildDesigns.delete(designId)
+      return planBlockedError(plan, 'model.build')
+    }
     // 每次 build 都会新开一个文档。迭代时（锁盖那次实测 零件12/13/19/21）
     // 旧文档既不关也不存，窗口和内存一路涨，而且「上一次的件」还留着脏状态。
     // 先收掉本服务建过、还没存盘、**已经被同 id 新文档换下来**的那几份：
@@ -5898,7 +5947,8 @@ async function handlePartEdit(args) {
         const fileCheck = checkDeliveredFile(editCadPath, 'sldprt', savedEdit.bytes)
         if (savedEdit.saved !== true || fileCheck.ok !== true) {
           throw fail('EDIT_SAVE_FAILED',
-            '改完存盘失败：' + (fileCheck.failed.join('、') || 'SOLIDWORKS 没有返回 saved'), { fileCheck })
+            '改完存盘失败：' + (fileCheck.failed.join('、') || 'SOLIDWORKS 没有返回 saved'),
+            { fileCheck, path: editCadPath, errors: savedEdit.errors, warnings: savedEdit.warnings })
         }
         const finalShape = geometry ?? result.geometry ?? {}
         if (assertPartBuild({ geometry: finalShape }) !== null) {
@@ -5933,7 +5983,7 @@ async function handlePartEdit(args) {
         const restored = restoreCad(editSnapshot, editCadPath)
         throw fail('EDIT_ROLLED_BACK',
           '这次修改没有提交：' + (error?.message ?? String(error)) + (restored ? '；磁盘文件已按快照恢复' : '；没有可用快照'),
-          { rollback: restored, snapshot: editSnapshot, cause: error?.code ?? null })
+          { rollback: restored, snapshot: editSnapshot, cause: error?.code ?? null, causeDetail: error?.detail })
       }
     }
     if (project) {
@@ -6076,6 +6126,11 @@ async function handlePartInspect(args) {
       height: args.height,
     })
 
+    const imageError = result.image?.captured === false
+      ? { code: result.image.code ?? 'CAPTURE_FAILED', message: result.imageError, detail: result.image.detail }
+      : null
+    if (imageError) result.image = null // 不把上一次同名的图片作为本次证据
+
     // 先把 BMP 转成 PNG，再拼返回值 —— 否则 artifacts 里给的是一个已经被删掉的路径。
     if (args.includeImage && result.image?.path && existsSync(result.image.path) && !args.imagePath) {
       result.image.path = bmpToPng(result.image.path, pair.png)
@@ -6094,6 +6149,7 @@ async function handlePartInspect(args) {
         sketches: result.sketches,
         dimensions: result.dimensions,
         equations: result.equations,
+        ...(imageError ? { imageError } : {}),
       },
       artifacts: result.image ? [{ kind: 'image', path: result.image.path, bytes: result.image.bytes }] : [],
     }), null, 2) }]
@@ -7045,6 +7101,7 @@ async function deliverPartFile({ designId, path: targetPath, started }) {
         artifacts: [{ kind: 'sldprt', path: targetPath, bytes }],
         changes: {
           repairedEquations: savedResult.repairedEquations,
+          errors: savedResult.errors, warnings: savedResult.warnings,
           fileCheck,
           designStore,
           activation,
@@ -7129,7 +7186,7 @@ async function handlePartExport(args) {
         designId,
         status: wrote && fileCheck.ok ? 'ok' : 'failed',
         artifacts: [{ kind: args.kind, path, bytes: result.bytes }],
-        changes: { repairedEquations: result.repairedEquations, fileCheck, designStore: null, activation, readback: null },
+        changes: { repairedEquations: result.repairedEquations, errors: result.errors, warnings: result.warnings, fileCheck, designStore: null, activation, readback: null },
       }),
     )
   } catch (error) {
@@ -7370,9 +7427,18 @@ if (COMPACT_MCP) {
 
 // --------------------------------------------------------------------------- 启动
 
+// The DSH engineering worker scopes its tools per order. Register its
+// common groups before tools/list so a Codex turn keeps one tool surface.
+if (MCP_TOOL_ALLOWLIST === null && !COMPACT_MCP) {
+  for (const name of (process.env.SW_MCP_PRELOAD ?? '').split(',').map(s => s.trim()).filter(Boolean)) {
+    if (onDemandPlans.has(name)) activateCapability(name)
+  }
+}
 const transport = new StdioServerTransport()
 pruneLogs()
-writeEvent({ level: 'info', tool: 'server', message: 'started', version: '0.6.0', logDir: LOG_DIR })
+writeEvent({ level: 'info', tool: 'server', message: 'started', version: '0.6.0', logDir: LOG_DIR,
+  background: process.env.SW_MCP_BACKGROUND === '1', instancePolicy: process.env.SW_MCP_INSTANCE_POLICY,
+  preloaded: [...activatedCapabilities] })
 await server.connect(transport)
 
 process.on('SIGINT', () => {

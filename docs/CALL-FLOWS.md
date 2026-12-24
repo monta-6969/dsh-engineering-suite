@@ -72,5 +72,5 @@ sequenceDiagram
 - **约束文本**：`draft2spec.mjs` 优先读取草稿器 `design.requirements.constraints[].statement`（兼容旧 `text` / `label`）。
 - **纯净 `electrical[]`**：仅从 `label`/`id` 识别真实电气件（电机、传感器、开关、急停、电控箱、接线盒等），自动排除「电机安装座 / 传感器支架 / 电控箱安装板」等结构安装件与 `desc` 误命中；同时保留带「占位」标注的真实电机。
 - **自动推导**：缺省 `dims_mm` 从 `params` / `bbox` 推导；缺省 `envelope_mm` 从所有非占位零件包围盒推导。
-- **级联失效**：`mergeSpec` 与 `markItem` 检测到零件几何签名（`geomSig`）变化或显式标 `stale` 时，自动沿 `deps` 向下游零件及 `ASM-MAIN` 级联置 `stale` 并清空 `reopened`。
+- **级联失效**：`mergeSpec` 与 `markItem` 检测到零件几何签名（2.0.0 为 `cad.geomKey`，旧称 `geomSig`）变化或显式标 `stale` 时，自动沿 `deps` 向下游零件及 `ASM-MAIN` 级联置 `stale` 并清空 `reopened`。
 - **PTC 输出强校验铁律**：所有注册给 PTC 的自定义工具，凡 `output.schema` 声明为 `{ type: 'string' }` 的字段，返回值必须为字符串（缺省返 `''` 或省略键），绝不能返回 `null`。

@@ -7,6 +7,7 @@
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
+import { coreToolNames } from '../server/tool-face.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
@@ -17,19 +18,11 @@ function record(name, pass, detail) {
   console.log(`${pass ? 'PASS' : 'FAIL'}  ${name}${detail ? `\n      ${detail}` : ''}`)
 }
 
-const EXPECTED_TOOLS = [
-  'workspace',
-  'catalog',
-  'model',
-  'inspect',
-  'select',
-  'capture',
-  'deliver',
-  'calculate',
-  'analysis',
-  'job',
-  'task',
-]
+// 2.0.0 默认只用核心工具面（model/drawing/inspect/constraints/workspace/catalog/
+// capture/deliver）；select/calculate/analysis/job/task 等是按需组，必须 catalog.activate
+// 才会出现（见 tool-face.mjs 的 TOOL_SPLITS / ON_DEMAND_WHOLE）。期望列表从真实
+// coreToolNames() 派生，不手写；catalog/capture/deliver 是未拆组的整工具（始终注册）。
+const EXPECTED_TOOLS = [...coreToolNames(), 'catalog', 'capture', 'deliver']
 const ENVELOPE_KEYS = ['summary', 'designId', 'status']
 
 const child = spawn(process.execPath, [join(root, 'server', 'server.mjs')], {
@@ -103,14 +96,16 @@ try {
   record('every tool declares an object input schema', noSchema.length === 0, noSchema.map((t) => t.name).join(', '))
 
   console.log('\n--- shapes ---')
-  const status = await callTool('workspace', { action: 'status' })
-  record('workspace returns the shared envelope', ENVELOPE_KEYS.every((k) => k in status), Object.keys(status).join(', '))
+  // 2.0.0：status 属按需组 workspace_ops（旧 workspace action=status 已被 schema 拒）。
+  await callTool('catalog', { action: 'activate', capability: 'workspace_ops' })
+  const status = await callTool('workspace_ops', { action: 'status' })
+  record('workspace_ops returns the shared envelope', ENVELOPE_KEYS.every((k) => k in status), Object.keys(status).join(', '))
   record(
-    'workspace reports capabilities with versions',
+    'workspace_ops reports capabilities with versions',
     Array.isArray(status.capabilities?.items) && status.capabilities.items.length > 0,
     `${status.capabilities?.items?.length} capabilities, versions ${JSON.stringify(status.capabilities?.version)}`,
   )
-  record('workspace says whether SOLIDWORKS is reachable', typeof status.status === 'string',
+  record('workspace_ops says whether SOLIDWORKS is reachable', typeof status.status === 'string',
     `status=${status.status} | ${status.summary}`)
   const unavailable = status.capabilities?.items?.filter((c) => !c.available) ?? []
   record('unavailable capabilities carry a reason', unavailable.every((c) => c.note && c.status),

@@ -3,3 +3,10 @@ node_modules/
 *.log
 .DS_Store
 Thumbs.db
+runtime/
+# 本机编译产物（随源码用 build.ps1 / setup.mjs 重新生成）
+src/modules/sw/bridge/bin/SwBridge-2*.exe
+src/modules/sw/bridge/bin/SwBridge-retired-*.exe
+src/modules/eplan/native/bridge/bin/
+src/modules/eplan/native/host/bin/
+src/modules/eplan/native/script/EplanMcpBootstrap-*.cs

@@ -32,7 +32,7 @@
   ],
   "engines": {
     "node": ">=20",
-    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0 || ^0.4.0-alpha.1"
   },
   "exports": {
     "./cordis.patch.yml": "./cordis.patch.yml",
@@ -64,6 +64,9 @@
   "dependencies": {
     "@modelcontextprotocol/server": "2.2.0",
     "zod": "4.6.7"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-mcp-client": "^0.3.0-rc.2 || ^0.4.0-alpha.1"
   },
   "scripts": {
     "build": "powershell -ExecutionPolicy Bypass -File bridge/build.ps1",

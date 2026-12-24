@@ -127,6 +127,10 @@ try {
     JSON.stringify(detail.changes.entry.evidence ?? {}))
   check('detail says how to execute it', detail.changes.entry.execute?.tool === 'model')
 
+  // 2.0.0：完整参数表/实时成员签名只在执行组已激活时返回；interop 条目属于
+  // advanced_api 按需组。先激活，再取 detail（未激活时只回摘要是设计行为）。
+  const activation = await callTool('catalog', { action: 'activate', capability: 'advanced_api' })
+  check('advanced_api activates for interop detail', activation.status === 'ok', activation.summary)
   const ifaceDetail = await callTool('catalog', { action: 'detail', id: 'interop:IModelDoc2' })
   check('interop detail includes live member signatures',
     (ifaceDetail.changes.members?.members ?? []).length > 20,

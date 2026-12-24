@@ -2,7 +2,7 @@
 //
 // 只检查三件本机可实测的事实（tools/pre-execute）：
 //   1. designId 必须显式给出，避免跨设计串台；
-//   2. 关系审计与 inspect action="verify" 给出非阻断告警提示；
+//   2. 关系审计与 qa action="verify" 给出非阻断告警提示；
 //   3. 当前 revision 至少有一张自己拍的新图（capture / compare），且输出路径上的旧文件
 //      不能早于最近一次几何修改（基于存在性、大小与 mtime，绝不计算 SHA-256/MD5）。
 
@@ -10,16 +10,15 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'n
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { auditRelations } from '../server/geometry-plan.mjs'
+import { isMutatingCall, isVerifyCall, toolBaseName } from '../server/live-actions.mjs'
 
 export const name = 'sw-review-gate'
 export const inject = ['tools']
 
-const MUTATING_ACTIONS = new Set(['build', 'edit', 'create', 'invoke', 'rebuild', 'undo', 'assemble', 'drawing'])
 const MAX_STATE_IMAGES = 16
 const GATE_FAILURE_LIMIT = 3
-const SESSIONS = new Map()
 
-const VERIFY_RERUN = '先对当前这一版重新跑 inspect action="verify" 带 expect，量到 status:"ok" 才谈交付。'
+const VERIFY_RERUN = '先对当前这一版重新跑 qa action="verify" 带 expect，量到 status:"ok" 才谈交付。'
 
 function sessionKey(agent) {
   return agent?.session?.id ?? agent?.id ?? agent?.session?.header?.id ?? 'unknown'
@@ -61,30 +60,6 @@ function activateDesign(state, designId) {
     state.images = []
   }
   return true
-}
-
-function stateOf(agent) {
-  const key = sessionKey(agent)
-  let state = SESSIONS.get(key)
-  if (state === undefined) {
-    state = {
-      key,
-      revision: 0,
-      images: [],
-      designId: null,
-      documentId: null,
-      lastMutationAt: 0,
-      relationAudit: null,
-      relationGate: null,
-      verify: null,
-      verifyStale: null,
-      designRevisions: new Map(),
-      liveSynced: false,
-      gateFailures: new Map(),
-    }
-    SESSIONS.set(key, state)
-  }
-  return state
 }
 
 function originKindOf(origin) {
@@ -188,7 +163,7 @@ export function evaluateVerifyGate(state, options = {}) {
       return {
         ok: false,
         code: 'VERIFY_NOT_RUN',
-        message: `没有当前这一版的 inspect action="verify" 结论（记录里那份是 revision ${stale.revision} 量的，现在 revision ${stale.currentRevision}）：` + VERIFY_RERUN,
+        message: `没有当前这一版的 qa action="verify" 结论（记录里那份是 revision ${stale.revision} 量的，现在 revision ${stale.currentRevision}）：` + VERIFY_RERUN,
         detail: { revision: state.revision, verifyRevision: stale.revision ?? null, stale: true },
       }
     }
@@ -210,7 +185,7 @@ export function evaluateVerifyGate(state, options = {}) {
     return {
       ok: false,
       code: 'VERIFY_FAILED',
-      message: `本轮 inspect action=verify 明确 failed${failed.length > 0 ? `（不符：${failed.join('、')}）` : ''}：先按差异改模型再重验。${summaryTail}`,
+      message: `本轮 qa action=verify 明确 failed${failed.length > 0 ? `（不符：${failed.join('、')}）` : ''}：先按差异改模型再重验。${summaryTail}`,
       detail: { revision: state.revision, status, failed },
     }
   }
@@ -220,7 +195,7 @@ export function evaluateVerifyGate(state, options = {}) {
     return {
       ok: false,
       code: 'VERIFY_NOT_RUN',
-      message: '本轮 inspect action=verify 是 not-run：' + VERIFY_RERUN + summaryTail,
+      message: '本轮 qa action=verify 是 not-run：' + VERIFY_RERUN + summaryTail,
       detail: { revision: state.revision, status },
     }
   }
@@ -229,7 +204,7 @@ export function evaluateVerifyGate(state, options = {}) {
   return {
     ok: false,
     code: 'VERIFY_INCOMPLETE',
-    message: `本轮 inspect action=verify 是 incomplete（${unmeasured.length} 项未量成）：\n${lines.join('\n')}${summaryTail}`,
+    message: `本轮 qa action=verify 是 incomplete（${unmeasured.length} 项未量成）：\n${lines.join('\n')}${summaryTail}`,
     detail: { revision: state.revision, status, unmeasured },
   }
 }
@@ -245,7 +220,7 @@ export function evaluateRelationGate(state, designId) {
     return {
       ok: false,
       code: 'RELATIONS_INCOMPLETE',
-      message: `项目 ${id ?? '(未知)'} 是仅草图构建，但没有关系审计记录。先 inspect action="relations" 再交付。`,
+      message: `项目 ${id ?? '(未知)'} 是仅草图构建，但没有关系审计记录。先 constraints action="relations" 再交付。`,
       detail: { designId: id },
     }
   }
@@ -260,7 +235,7 @@ export function evaluateRelationGate(state, designId) {
       ok: false,
       code: 'RELATIONS_INCOMPLETE',
       message: `关系审计是 revision ${audit.revision} 的，当前几何已是 revision ${state.revision}（差 ${gap}）。`
-        + ' 改过几何之后要重新 inspect action="relations" 再交付 —— 而且**改一次就要重读一次**：'
+        + ' 改过几何之后要重新 constraints action="relations" 再交付 —— 而且**改一次就要重读一次**：'
         + '如果跑完一次差值仍然不变，按提示用 force:"manual" 或在汇报里说明。',
       detail: { designId: id, auditRevision: audit.revision, revision: state.revision, gap },
     }
@@ -395,12 +370,39 @@ function knownDesignIds(state) {
 
 export function apply(ctx, config = {}) {
   const gateNames = config.gate ?? [/(^|__)deliver$/]
+  // 每个挂载实例（预设重载 / 同进程多预设）各自一份会话账本。模块级 Map 会被
+  // 同一进程里的多次 apply 共享：重载后旧状态的残留会继续生效，两个挂载还会
+  // 对同一个事件各自累加 revision。放到 apply 闭包里，dispose 后随闭包回收。
+  const SESSIONS = new Map()
 
-  const isGateCall = (exec) => {
-    const toolName = String(exec?.name ?? '')
-    if (/(^|__)update_goal$/.test(toolName)) return exec?.arguments?.action === 'complete'
-    return gateNames.some((pattern) => pattern.test(toolName))
+  function stateOf(agent) {
+    const key = sessionKey(agent)
+    let state = SESSIONS.get(key)
+    if (state === undefined) {
+      state = {
+        key,
+        revision: 0,
+        images: [],
+        designId: null,
+        documentId: null,
+        lastMutationAt: 0,
+        relationAudit: null,
+        relationGate: null,
+        verify: null,
+        verifyStale: null,
+        designRevisions: new Map(),
+        liveSynced: false,
+        gateFailures: new Map(),
+      }
+      SESSIONS.set(key, state)
+    }
+    return state
   }
+
+  // 只拦 deliver。update_goal 的 DSH 工具 schema 没有 designId，也不是交付动作：
+  // 把它当门禁调用会让「目标完成」永远缺 designId 被拒（C4）。交付证据门仍由
+  // deliver 自己把守，update_goal 不代替它。
+  const isGateCall = (exec) => gateNames.some((pattern) => pattern.test(String(exec?.name ?? '')))
 
   ctx.on('tools/execute', async (exec, next) => {
     const result = await next()
@@ -410,7 +412,9 @@ export function apply(ctx, config = {}) {
       const state = stateOf(exec.agent)
       const syncedLive = syncFromLive(state, envelope?.designId)
       if (!syncedLive) activateDesign(state, envelope?.designId)
-      if (/(^|__)model$/.test(toolName) && MUTATING_ACTIONS.has(exec?.arguments?.action) && envelope?.status !== 'failed') {
+      // 按真实工具分组判断（constraints/assembly/drawing/advanced_api/qa…），
+      // 不按旧的 mcp__sw__model / mcp__sw__inspect 名字猜。
+      if (isMutatingCall(toolName, exec?.arguments) && envelope?.status !== 'failed') {
         state.lastMutationAt = Date.now()
         if (!syncedLive && envelope?.status === 'ok') {
           state.revision += 1
@@ -419,7 +423,7 @@ export function apply(ctx, config = {}) {
       }
       if (envelope !== null) {
         const action = exec?.arguments?.action
-        if (/(^|__)inspect$/.test(toolName) && action === 'verify' && typeof envelope?.status === 'string') {
+        if (isVerifyCall(toolName, exec?.arguments) && typeof envelope?.status === 'string') {
           const checks = Array.isArray(envelope?.changes?.checks) ? envelope.changes.checks : []
           const checkStatus = (c) => String(c?.status ?? (c?.pass ? 'pass' : 'fail'))
           state.verifyStale = null
@@ -432,7 +436,7 @@ export function apply(ctx, config = {}) {
             unmeasured: checks.filter((c) => checkStatus(c) === 'unmeasured').slice(0, 6),
           }
         }
-        const origin = `${toolName.replace(/^mcp__sw__/, '')}${action ? `.${action}` : ''}`
+        const origin = `${toolBaseName(toolName)}${action ? `.${action}` : ''}`
         collectImages(state, envelope, origin)
       }
     } catch (error) {
@@ -453,7 +457,7 @@ export function apply(ctx, config = {}) {
       const known = knownDesignIds(state)
       return {
         kind: 'deny',
-        reason: 'DESIGN_ID_REQUIRED: deliver / update_goal 必须显式传 designId。'
+        reason: 'DESIGN_ID_REQUIRED: deliver 必须显式传 designId。'
           + (known.length ? ` 本会话见过的 designId：${known.join(', ')}。` : ''),
       }
     }

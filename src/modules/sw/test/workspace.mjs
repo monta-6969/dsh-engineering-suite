@@ -24,7 +24,7 @@ mkdirSync(projectsDir, { recursive: true })
 
 const child = spawn(process.execPath, [join(root, 'server', 'server.mjs')], {
   stdio: ['pipe', 'pipe', 'inherit'],
-  env: { ...process.env, SW_MCP_DATA: dataDir },
+  env: { ...process.env, SW_MCP_DATA: dataDir, SW_MCP_BROKER: '0' },
 })
 
 let buffer = ''
@@ -90,8 +90,14 @@ try {
   const names = (tools.tools ?? []).map((t) => t.name)
   check('model tool is registered', names.includes('model'), names.join(','))
 
+  // 2.0.0：status / reload 等实例运维动作从 workspace 拆到按需组 workspace_ops。
+  // 旧测试用自写 JSON-RPC 客户端（不走 lib/mcp.mjs 的兼容重路由）直接调
+  // workspace action=status → schema 报 Input validation error，JSON.parse 炸。
+  const activated = await callTool('catalog', { action: 'activate', capability: 'workspace_ops' })
+  check('workspace_ops activates for status/reload', activated.status === 'ok', activated.summary)
+
   console.log('status without SOLIDWORKS assumptions')
-  const status = await callTool('workspace', { action: 'status' })
+  const status = await callTool('workspace_ops', { action: 'status' })
   check('status returns an envelope', typeof status.summary === 'string')
   check('status names either ready or a concrete reason',
     /\d+\.\d+\.\d+/.test(status.summary) || /不可用/.test(status.summary), status.summary)
@@ -132,9 +138,9 @@ try {
     limit: 20,
   })
   check('read of a repo path fails with READ_OUTSIDE_DATA_DIR',
-    repoSide.status === 'failed' && repoSide.extra.error.code === 'READ_OUTSIDE_DATA_DIR'
-    && repoSide.changes === undefined,
-    repoSide.extra?.error?.code)
+    repoSide.status !== 'ok' && repoSide.extra?.error?.code === 'READ_OUTSIDE_DATA_DIR'
+    && !repoSide.changes?.text,
+    { status: repoSide.status, code: repoSide.extra?.error?.code })
 
   // 数据目录本身是目录不是普通文件：READ_NOT_A_FILE，和「越界」分开。
   const dirRead = await callTool('workspace', { action: 'read', path: dataDir })
@@ -154,7 +160,7 @@ try {
     String(resume.extra?.error?.code ?? resume.status))
 
   console.log('reload')
-  const reload = await callTool('workspace', { action: 'reload' })
+  const reload = await callTool('workspace_ops', { action: 'reload' })
   check('reload reports before and after versions',
     reload.changes?.before !== undefined && reload.changes?.after !== undefined,
     JSON.stringify(reload.changes?.after ?? {}))

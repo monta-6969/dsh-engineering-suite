@@ -29,6 +29,11 @@ let nextId = 1
 child.stderr.on('data', (chunk) => process.stderr.write(`[server] ${chunk}`))
 
 const settled = new Promise((resolve, reject) => {
+  // 旧实现只靠 120s 定时器 resolve：finally 里 child.kill() 后 await settled
+  // 仍要等满两分钟 → 测试在 90s 超时被杀（报告其实已经打印完）。子进程 close
+  // 就立即放行；定时器只作兜底并清理。
+  const fallback = setTimeout(() => resolve(), 120_000)
+  child.on('close', () => { clearTimeout(fallback); resolve() })
   child.stdout.on('data', (chunk) => {
     buffer += chunk.toString()
     let index
@@ -48,8 +53,7 @@ const settled = new Promise((resolve, reject) => {
       if (typeof message.method === 'string') notifications.push(message.method)
     }
   })
-  child.on('error', reject)
-  setTimeout(() => resolve(), 120_000)
+  child.on('error', (error) => { clearTimeout(fallback); reject(error) })
 })
 
 function request(method, params) {

@@ -58,7 +58,11 @@ export function hostRejection(ctx, request) {
 }
 
 /**
- * 第二道准入栅栏：校验环回远端地址 + 环回 Host 头 + 同源 Origin。
+ * 第二道准入栅栏（无宿主栅栏时的兜底）：校验环回远端地址 + 环回 Host 头 + 同源 Origin。
+ *
+ * 注意：DSH 0.3.0-rc.4 的来源策略（`isTrustedApiRequest`）还接受 `trustedHosts`
+ * 与监听器绑定的本机地址，并由 `connection.admit()` 在凭据之前统一裁决。真实宿主上
+ * 以第一道 `hostRejection()` 的结果为准；本函数只认 loopback，不能再拿来否决宿主的放行。
  * @param {import('node:http').IncomingMessage} request
  * @returns {boolean}
  */
@@ -79,7 +83,30 @@ export function isTrustedLoopback(request) {
 }
 
 /**
- * 组合准入判定：先问宿主，再验环回同源。返回 `undefined` 表示允许，否则返回 HTTP 状态码。
+ * 是否真的有一个可询问的宿主准入栅栏（0.3.x 的 `admit` 或旧的 `requestRejection`）。
+ * 只用来决定「第一道栅栏没有拒绝时要不要退回环回兜底」，不代表鉴权结果。
+ * @param {any} ctx
+ * @returns {boolean}
+ */
+function hasHostGate(ctx) {
+  const connection = ctx?.connection ?? ctx?.get?.('connection')
+  return Boolean(connection)
+    && (typeof connection.admit === 'function' || typeof connection.requestRejection === 'function')
+}
+
+/**
+ * 组合准入判定：先问宿主；仅当拿不到宿主栅栏时，才退回环回同源兜底。
+ * 返回 `undefined` 表示允许，否则返回 HTTP 状态码。
+ *
+ * F4：DSH 0.3.0-rc.4 的 `connection.admit()` 用 `isTrustedApiRequest()` 校验 Host/Origin：
+ * 它接受环回、deployment 绑定的本机地址（`webServer.host`）与配置的 `trustedHosts`，
+ * 并拒绝跨站 / 异源 Origin，通过后还会继续做凭据认证。以前这里无条件追加
+ * `isTrustedLoopback()`，会把 `dsh web --host <LAN-IP>` / `--trusted-host <name>` 的
+ * 合法同源访问在 freecad 路由上拒成 403，与宿主策略及 sw3d 路由不一致。
+ *
+ * 有宿主栅栏时以它的裁决为准（Host / Origin / 跨站 / 凭据都已由第一道栅栏处理，
+ * 不是「全部放行」）；拿不到宿主栅栏（离线、单元测试上下文）时才保留严格的
+ * 环回 + 同源兜底，仍然 fail-closed。
  * @param {any} ctx
  * @param {import('node:http').IncomingMessage} request
  * @returns {number | undefined}
@@ -87,6 +114,7 @@ export function isTrustedLoopback(request) {
 export function checkLoopbackAccess(ctx, request) {
   const rejected = hostRejection(ctx, request)
   if (rejected !== undefined) return rejected
+  if (hasHostGate(ctx)) return undefined
   return isTrustedLoopback(request) ? undefined : 403
 }
 
